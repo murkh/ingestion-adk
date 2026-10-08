@@ -53,10 +53,10 @@ Checked by Claude (not a substitute for your validation):
 - `stg_orders_import` was set back to included after the check.
 
 User validates:
-- [ ] `/review/tables` → Run introspection: the catalog matches the seed DB (5 tables, comments, PK/FK, low-card values such as `stat_cd`, `rgn`, `chnl`)
-- [ ] Excluding `stg_orders_import` works and survives re-introspection
-- [ ] `/ui/` → `explorer`: "what values does orders.stat_cd have?" is answered through tool calls visible in the event view
-- [ ] Write SQL and SQL against an excluded table are refused (ask explorer to `run_sql` them verbatim)
+- [x] `/review/tables` → Run introspection: the catalog matches the seed DB (5 tables, comments, PK/FK, low-card values such as `stat_cd`, `rgn`, `chnl`)
+- [x] Excluding `stg_orders_import` works and survives re-introspection
+- [x] `/ui/` → `explorer`: "what values does orders.stat_cd have?" is answered through tool calls visible in the event view
+- [x] Write SQL and SQL against an excluded table are refused (ask explorer to `run_sql` them verbatim)
 
 Validated by user:
 Notes:
