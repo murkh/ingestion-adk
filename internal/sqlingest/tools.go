@@ -1,0 +1,303 @@
+package sqlingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+
+	"ingestion-adk/internal/store"
+)
+
+const (
+	maxRows       = 20
+	explainPrefix = "EXPLAIN (VERBOSE, FORMAT JSON) "
+	wrapPrefix    = "SELECT * FROM (\n"
+)
+
+var selectRe = regexp.MustCompile(`(?i)^\s*(select|with)\b`)
+
+// checkSelect accepts a single SELECT/WITH query and strips trailing semicolons.
+// Multiple statements are rejected later by the extended protocol and the subquery wrap.
+func checkSelect(sql string) (string, error) {
+	sql = strings.TrimRight(strings.TrimSpace(sql), "; \t\r\n")
+	if !selectRe.MatchString(sql) {
+		return "", errors.New("only a single read-only SELECT or WITH query is allowed")
+	}
+	return sql, nil
+}
+
+// readOnly runs fn in a read-only source transaction with a 5s statement timeout.
+func readOnly(ctx context.Context, src *pgxpool.Pool, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, src, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
+// runReadOnly runs one SELECT/WITH query and returns at most maxRows rows. Every relation in the
+// query plan must be in scope (the included tables). Postgres errors keep detail, hint and position.
+// ponytail: scope is a relevance filter, not a security boundary (functions like query_to_xml can
+// reach other tables); the read-only role + read-only transaction are the boundary.
+func runReadOnly(ctx context.Context, src *pgxpool.Pool, scope map[string]store.TableInfo, sql string) (store.Rows, error) {
+	sql, err := checkSelect(sql)
+	if err != nil {
+		return store.Rows{}, err
+	}
+	wrapped := wrapPrefix + sql + fmt.Sprintf("\n) q LIMIT %d", maxRows+1)
+	offset := len(explainPrefix) + len(wrapPrefix)
+	var out store.Rows
+	err = readOnly(ctx, src, func(tx pgx.Tx) error {
+		var plan any
+		if err := tx.QueryRow(ctx, explainPrefix+wrapped).Scan(&plan); err != nil {
+			return err
+		}
+		rels := map[string]bool{}
+		relations(plan, rels)
+		var bad []string
+		for r := range rels {
+			if _, ok := scope[r]; !ok {
+				bad = append(bad, r)
+			}
+		}
+		if len(bad) > 0 {
+			slices.Sort(bad)
+			return fmt.Errorf("query uses tables that are excluded or unknown: %s", strings.Join(bad, ", "))
+		}
+		offset = len(wrapPrefix)
+		rows, err := tx.Query(ctx, wrapped, pgx.QueryResultFormats{pgx.TextFormatCode})
+		if err != nil {
+			return err
+		}
+		out, err = collect(rows, maxRows)
+		return err
+	})
+	return out, pgDetail(err, offset)
+}
+
+// relations collects "schema.table" for every relation scanned in an EXPLAIN (VERBOSE, FORMAT JSON) plan.
+func relations(node any, out map[string]bool) {
+	switch n := node.(type) {
+	case map[string]any:
+		if rel, ok := n["Relation Name"].(string); ok {
+			schema, _ := n["Schema"].(string)
+			out[schema+"."+rel] = true
+		}
+		for _, v := range n {
+			relations(v, out)
+		}
+	case []any:
+		for _, v := range n {
+			relations(v, out)
+		}
+	}
+}
+
+// pgDetail appends a Postgres error's detail, hint and position (relative to the caller's SQL,
+// i.e. minus the offset of our wrapper) so an agent can fix its query.
+func pgDetail(err error, offset int) error {
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
+		return err
+	}
+	var extra string
+	if pe.Detail != "" {
+		extra += "; detail: " + pe.Detail
+	}
+	if pe.Hint != "" {
+		extra += "; hint: " + pe.Hint
+	}
+	if p := int(pe.Position) - offset; pe.Position > 0 && p > 0 {
+		extra += fmt.Sprintf("; at character %d of your SQL", p)
+	}
+	return fmt.Errorf("%w%s", err, extra)
+}
+
+// Tools are the read-only source-DB tools the pipeline agents use. Table arguments are limited to
+// tables marked included in rag.tables.
+type Tools struct {
+	Src   *pgxpool.Pool
+	Store *store.Store
+}
+
+func (t *Tools) scope(ctx context.Context) (map[string]store.TableInfo, error) {
+	all, err := t.Store.Tables(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]store.TableInfo{}
+	for _, tb := range all {
+		if tb.Included {
+			m[tb.Name] = tb.Info
+		}
+	}
+	if len(m) == 0 {
+		return nil, errors.New("no included tables: run introspection at /review/tables first")
+	}
+	return m, nil
+}
+
+func lookup(scope map[string]store.TableInfo, name string) (store.TableInfo, error) {
+	info, ok := scope[name]
+	if !ok {
+		return info, fmt.Errorf("unknown or excluded table %q; available: %s", name, strings.Join(slices.Sorted(maps.Keys(scope)), ", "))
+	}
+	return info, nil
+}
+
+type noArgs struct{}
+
+type tableArgs struct {
+	Table string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables, e.g. public.orders"`
+}
+
+type sampleArgs struct {
+	Table string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables"`
+	Limit int    `json:"limit" jsonschema:"number of rows, 1 to 20"`
+}
+
+type columnArgs struct {
+	Table  string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables"`
+	Column string `json:"column" jsonschema:"column name"`
+}
+
+type sqlArgs struct {
+	SQL string `json:"sql" jsonschema:"one read-only SELECT or WITH query; schema-qualify tables"`
+}
+
+type tableSummary struct {
+	Name    string `json:"name"`
+	Summary string `json:"summary"`
+}
+
+type tableList struct {
+	Tables []tableSummary `json:"tables"`
+}
+
+type columnProfile struct {
+	Rows      int64         `json:"rows"`
+	NonNull   int64         `json:"non_null"`
+	Distinct  int64         `json:"distinct"`
+	Min       *string       `json:"min,omitempty"`
+	Max       *string       `json:"max,omitempty"`
+	TopValues []store.Value `json:"top_values"`
+}
+
+func (t *Tools) listTables(ctx agent.Context, _ noArgs) (tableList, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return tableList{}, err
+	}
+	out := tableList{Tables: []tableSummary{}}
+	for _, name := range slices.Sorted(maps.Keys(scope)) {
+		info := scope[name]
+		cols := make([]string, len(info.Columns))
+		for i, c := range info.Columns {
+			cols[i] = c.Name
+		}
+		s := fmt.Sprintf("~%d rows; columns: %s", info.RowEstimate, strings.Join(cols, ", "))
+		if info.Comment != "" {
+			s = info.Comment + "; " + s
+		}
+		out.Tables = append(out.Tables, tableSummary{Name: name, Summary: s})
+	}
+	return out, nil
+}
+
+func (t *Tools) describeTable(ctx agent.Context, a tableArgs) (store.TableInfo, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return store.TableInfo{}, err
+	}
+	return lookup(scope, a.Table)
+}
+
+func (t *Tools) sampleRows(ctx agent.Context, a sampleArgs) (store.Rows, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return store.Rows{}, err
+	}
+	info, err := lookup(scope, a.Table)
+	if err != nil {
+		return store.Rows{}, err
+	}
+	limit := min(max(a.Limit, 1), maxRows)
+	return runReadOnly(ctx, t.Src, scope, fmt.Sprintf("SELECT * FROM %s LIMIT %d", pgx.Identifier{info.Schema, info.Table}.Sanitize(), limit))
+}
+
+func (t *Tools) columnProfile(ctx agent.Context, a columnArgs) (columnProfile, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return columnProfile{}, err
+	}
+	info, err := lookup(scope, a.Table)
+	if err != nil {
+		return columnProfile{}, err
+	}
+	if !slices.ContainsFunc(info.Columns, func(c store.Column) bool { return c.Name == a.Column }) {
+		return columnProfile{}, fmt.Errorf("table %s has no column %q", a.Table, a.Column)
+	}
+	tbl, col := pgx.Identifier{info.Schema, info.Table}.Sanitize(), pgx.Identifier{a.Column}.Sanitize()
+	var p columnProfile
+	err = readOnly(ctx, t.Src, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT count(*), count(%s), count(DISTINCT %[1]s::text) FROM %s", col, tbl)).
+			Scan(&p.Rows, &p.NonNull, &p.Distinct); err != nil {
+			return err
+		}
+		var err error
+		if p.TopValues, err = topValues(ctx, tx, tbl, a.Column, 10); err != nil {
+			return err
+		}
+		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // savepoint: min/max fails for unordered types
+			return sp.QueryRow(ctx, fmt.Sprintf("SELECT min(%s)::text, max(%[1]s)::text FROM %s", col, tbl)).Scan(&p.Min, &p.Max)
+		})
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "42883" { // undefined_function: no ordering for this type (boolean, json, ...)
+			err = nil
+		}
+		return err
+	})
+	return p, err
+}
+
+func (t *Tools) runSQL(ctx agent.Context, a sqlArgs) (store.Rows, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return store.Rows{}, err
+	}
+	return runReadOnly(ctx, t.Src, scope, a.SQL)
+}
+
+// All returns the source-DB tools: list_tables, describe_table, sample_rows, column_profile, run_sql.
+func (t *Tools) All() ([]tool.Tool, error) {
+	var errs []error
+	mk := func(tl tool.Tool, err error) tool.Tool {
+		errs = append(errs, err)
+		return tl
+	}
+	tools := []tool.Tool{
+		mk(functiontool.New(functiontool.Config{Name: "list_tables",
+			Description: "Lists the source tables you may use, each with row estimate, columns and comment."}, t.listTables)),
+		mk(functiontool.New(functiontool.Config{Name: "describe_table",
+			Description: "Full introspection of one table: column types, nullability, defaults, comments, primary/foreign keys, sample rows, and every distinct value (with counts) of low-cardinality columns."}, t.describeTable)),
+		mk(functiontool.New(functiontool.Config{Name: "sample_rows",
+			Description: "Returns up to 20 rows of a table; values are in Postgres text form, null = NULL."}, t.sampleRows)),
+		mk(functiontool.New(functiontool.Config{Name: "column_profile",
+			Description: "Exact profile of one column: row count, non-null count, distinct count, min/max (if orderable) and the 10 most frequent values."}, t.columnProfile)),
+		mk(functiontool.New(functiontool.Config{Name: "run_sql",
+			Description: "Runs one read-only SELECT/WITH query (5s timeout, at most 20 rows returned) and returns the rows, or the Postgres error with detail, hint and position so you can fix the query."}, t.runSQL)),
+	}
+	return tools, errors.Join(errs...)
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -172,6 +173,94 @@ func (s *Store) Search(ctx context.Context, query string, kinds []string, k int)
 		err := r.Scan(&h.Kind, &h.Source, &h.Content, &h.Metadata, &h.Distance)
 		return h, err
 	})
+}
+
+// TableInfo is the deterministic introspection of one source table (rag.tables.info).
+type TableInfo struct {
+	Schema      string       `json:"schema"`
+	Table       string       `json:"table"`
+	Comment     string       `json:"comment,omitempty"`
+	RowEstimate int64        `json:"row_estimate"`
+	Columns     []Column     `json:"columns"`
+	PrimaryKey  []string     `json:"primary_key,omitempty"`
+	ForeignKeys []ForeignKey `json:"foreign_keys,omitempty"`
+	Samples     Rows         `json:"samples"`
+}
+
+func (t TableInfo) Name() string { return t.Schema + "." + t.Table }
+
+type Column struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Nullable bool   `json:"nullable"`
+	Default  string `json:"default,omitempty"`
+	Comment  string `json:"comment,omitempty"`
+	// Values lists every distinct non-null value (most frequent first) when the column is low-cardinality.
+	Values []Value `json:"values,omitempty"`
+}
+
+type Value struct {
+	Value string `json:"value"`
+	Count int64  `json:"count"`
+}
+
+type ForeignKey struct {
+	Columns    []string `json:"columns"`
+	RefTable   string   `json:"ref_table"`
+	RefColumns []string `json:"ref_columns"`
+}
+
+// Rows is a query result with every value in Postgres text form (nil = NULL).
+type Rows struct {
+	Columns   []string    `json:"columns"`
+	Rows      [][]*string `json:"rows"`
+	Truncated bool        `json:"truncated,omitempty"`
+}
+
+type Table struct {
+	Name      string
+	Included  bool
+	Info      TableInfo
+	Status    string
+	UpdatedAt time.Time
+}
+
+// UpsertTableInfos stores fresh introspection results, keeping each table's included flag, doc, qa_pairs and status.
+func (s *Store) UpsertTableInfos(ctx context.Context, infos []TableInfo) error {
+	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		for _, info := range infos {
+			if _, err := tx.Exec(ctx, `INSERT INTO rag.tables (name, info) VALUES ($1, $2)
+				ON CONFLICT (name) DO UPDATE SET info = EXCLUDED.info, updated_at = now()`, info.Name(), info); err != nil {
+				return fmt.Errorf("upsert %s: %w", info.Name(), err)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) Tables(ctx context.Context) ([]Table, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, status, updated_at FROM rag.tables ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Table])
+}
+
+// Table returns one rag.tables row; pgx.ErrNoRows if it does not exist.
+func (s *Store) Table(ctx context.Context, name string) (Table, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, status, updated_at FROM rag.tables WHERE name = $1`, name)
+	if err != nil {
+		return Table{}, err
+	}
+	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[Table])
+}
+
+func (s *Store) SetIncluded(ctx context.Context, name string, included bool) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE rag.tables SET included = $2, updated_at = now() WHERE name = $1`, name, included)
+	if err == nil && tag.RowsAffected() != 1 {
+		err = fmt.Errorf("table %q not found", name)
+	}
+	return err
 }
 
 type Health struct {

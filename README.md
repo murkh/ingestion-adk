@@ -19,7 +19,7 @@ go run ./cmd/server web api webui review
 
 | URL | What |
 |---|---|
-| http://localhost:8080/review/ | Review pages (health, and later the pipeline) |
+| http://localhost:8080/review/ | Review pages: health, tables (introspection, include/exclude) |
 | http://localhost:8080/ui/ | ADK web UI: chat with agents, events, state |
 | http://localhost:3000 | Langfuse (login `admin@local.dev` / `admin12345`) |
 | http://localhost:8081 | TEI embeddings (`BAAI/bge-small-en-v1.5`, 384 dims) |
@@ -28,5 +28,5 @@ Demo source DB: `postgres://source_ro:source_ro@localhost:5432/source`. It is re
 
 ## Test
 ```sh
-go vet ./... && go test ./...   # DB/TEI-backed tests skip unless VECTOR_DATABASE_URL and EMBED_* are set
+go vet ./... && go test ./...   # DB/TEI-backed tests skip unless SOURCE_DATABASE_URL, VECTOR_DATABASE_URL and EMBED_* are set
 ```

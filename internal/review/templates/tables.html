@@ -1,0 +1,29 @@
+{{template "head" .}}
+<h1>Tables</h1>
+{{if .Error}}<p class="bad">{{.Error}}</p>{{end}}
+<form method="post" action="/review/introspect">
+  <label>Schema <input name="schema" value="public" required></label>
+  <button>Run introspection</button>
+  <span class="muted">Refreshes table info; keeps docs, Q→SQL pairs and include flags.</span>
+</form>
+<table>
+  <tr><th>Table</th><th>Rows (est.)</th><th>Columns</th><th>Status</th><th>Included</th><th>Updated</th></tr>
+  {{range .Tables}}
+  <tr>
+    <td><a href="/review/tables/{{.Name}}"><code>{{.Name}}</code></a>{{with .Info.Comment}}<br><span class="muted">{{.}}</span>{{end}}</td>
+    <td>{{.Info.RowEstimate}}</td>
+    <td>{{len .Info.Columns}}</td>
+    <td>{{.Status}}</td>
+    <td>
+      <form method="post" action="/review/tables/{{.Name}}/include">
+        {{if .Included}}<span class="ok">yes</span> <input type="hidden" name="included" value="false"><button>Exclude</button>
+        {{else}}<span class="bad">no</span> <input type="hidden" name="included" value="true"><button>Include</button>{{end}}
+      </form>
+    </td>
+    <td class="muted">{{.UpdatedAt.Format "2006-01-02 15:04"}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="6" class="muted">No tables yet. Run introspection.</td></tr>
+  {{end}}
+</table>
+{{template "foot"}}

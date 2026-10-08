@@ -1,0 +1,39 @@
+{{template "head" .}}
+{{with .T}}
+<h1><code>{{.Name}}</code></h1>
+<p>
+  {{with .Info.Comment}}{{.}} · {{end}}~{{.Info.RowEstimate}} rows · status <strong>{{.Status}}</strong> ·
+  {{if .Included}}<span class="ok">included</span>{{else}}<span class="bad">excluded</span>{{end}}
+</p>
+<p>
+  Primary key: {{with .Info.PrimaryKey}}<code>{{range $i, $c := .}}{{if $i}}, {{end}}{{$c}}{{end}}</code>{{else}}<span class="muted">none</span>{{end}}
+</p>
+<h2>Foreign keys</h2>
+{{range .Info.ForeignKeys}}
+<p><code>({{range $i, $c := .Columns}}{{if $i}}, {{end}}{{$c}}{{end}}) → <a href="/review/tables/{{.RefTable}}">{{.RefTable}}</a>({{range $i, $c := .RefColumns}}{{if $i}}, {{end}}{{$c}}{{end}})</code></p>
+{{else}}<p class="muted">none declared</p>{{end}}
+
+<h2>Columns</h2>
+<table>
+  <tr><th>Column</th><th>Type</th><th>Null</th><th>Default</th><th>Comment</th><th>Values (low-cardinality)</th></tr>
+  {{range .Info.Columns}}
+  <tr>
+    <td><code>{{.Name}}</code></td>
+    <td><code>{{.Type}}</code></td>
+    <td>{{if .Nullable}}yes{{end}}</td>
+    <td><code>{{.Default}}</code></td>
+    <td>{{.Comment}}</td>
+    <td>{{range $i, $v := .Values}}{{if $i}}, {{end}}<code>{{$v.Value}}</code> <span class="muted">({{$v.Count}})</span>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+
+<h2>Sample rows</h2>
+<table>
+  <tr>{{range .Info.Samples.Columns}}<th>{{.}}</th>{{end}}</tr>
+  {{range .Info.Samples.Rows}}
+  <tr>{{range .}}<td>{{if .}}{{.}}{{else}}<span class="muted">NULL</span>{{end}}</td>{{end}}</tr>
+  {{else}}<tr><td class="muted">empty table</td></tr>{{end}}
+</table>
+{{end}}
+{{template "foot"}}

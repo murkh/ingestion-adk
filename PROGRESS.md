@@ -1,8 +1,8 @@
 # Progress
 
 ## Status
-- **Current phase:** 1. Foundation and connectivity
-- **State:** validated
+- **Current phase:** 2. Introspection + agent tools
+- **State:** awaiting validation
 - **Last updated:** 2026-10-08
 
 ## Phases
@@ -38,7 +38,28 @@ Validated by user: 2026-10-08
 Notes:
 
 ### Phase 2: Introspection + agent tools
-- [ ] not started
+Tasks:
+- [x] `sqlingest.Introspect(schema)`: tables, columns, types, nullability, defaults, comments, PK/FK, 5 sample rows, every distinct value of low-cardinality (≤50) columns. Fails with "run ANALYZE" if a table has no stats.
+- [x] `rag.tables` upsert keeps `included`, `doc`, `qa_pairs`, `status`
+- [x] `/review/tables` page: list, "Run introspection" form, include/exclude toggle. `/review/tables/{name}` page: info view.
+- [x] `tools.go`: `runReadOnly`, plus `list_tables`, `describe_table`, `sample_rows`, `column_profile`, `run_sql`
+- [x] `explorer` agent (root in `/ui/`; `ping` still listed)
+- [x] `go vet ./... && go test ./...` passes. The `sqlingest` DB test ran against the live source DB.
+
+Checked by Claude (not a substitute for your validation):
+- Introspection lists 5 tables. `orders.stat_cd` = 1/2/3/9 with counts. `orders` has no FK; `order_items` has 2.
+- Exclude/include toggle works. Unknown table → 404. Bad schema → error shown on the page.
+- `explorer` via `/api/run`: answered the stat_cd question using `list_tables` → `describe_table`. With `stg_orders_import` excluded, `run_sql` returned `query uses tables that are excluded or unknown`, and a `DELETE` returned `only a single read-only SELECT or WITH query is allowed`.
+- `stg_orders_import` was set back to included after the check.
+
+User validates:
+- [ ] `/review/tables` → Run introspection: the catalog matches the seed DB (5 tables, comments, PK/FK, low-card values such as `stat_cd`, `rgn`, `chnl`)
+- [ ] Excluding `stg_orders_import` works and survives re-introspection
+- [ ] `/ui/` → `explorer`: "what values does orders.stat_cd have?" is answered through tool calls visible in the event view
+- [ ] Write SQL and SQL against an excluded table are refused (ask explorer to `run_sql` them verbatim)
+
+Validated by user:
+Notes:
 
 ### Phase 3: Description agent + HITL
 - [ ] not started
@@ -58,6 +79,13 @@ Notes:
 - **2026-10-08: Langfuse v4 API.** v4 runs in events-only mode, so `/api/public/traces` is unavailable. Use `/api/public/v2/observations`. ADK's `gen_ai.input.messages` is mapped to the generation input; output mapping is still unconfirmed.
 - **2026-10-08: Seed file location.** The seed lives at `docker/initdb/seed/source-seed.sql`, not `docker/source-seed.sql`, so the initdb script can reach it inside the mounted directory.
 - **2026-10-08: `.env` loading.** A ~15-line loader in `main.go` (no godotenv). Values are literal: no quotes, no expansion. Real env vars win.
+- **2026-10-08: Low-cardinality values (deviation).** `pg_stats.n_distinct` selects the candidate columns, and an exact `GROUP BY` query reads their values and counts. The plan used `most_common_vals`, but the MCV list can omit rare values, and Phase 5 embeds one record per value.
+- **2026-10-08: Missing stats check.** A table counts as unanalyzed when `pg_class.reltuples < 0`. An analyzed empty table is fine.
+- **2026-10-08: Table scope in `run_sql`.** `EXPLAIN (VERBOSE, FORMAT JSON)` lists every relation the query scans, and anything not included is refused. This is a relevance filter, not a security boundary: functions such as `query_to_xml` can reach other tables. The boundary is still the `source_ro` role plus the read-only transaction.
+- **2026-10-08: `run_sql` mechanics.** The query is wrapped as `SELECT * FROM (…) q LIMIT 21` on the extended protocol, which rules out multiple statements. Results are read in text format, so values look like psql output. Error positions are shifted back to the agent's own SQL.
+- **2026-10-08: `get_glossary` and `ask_human` moved to Phase 3.** They only make sense once the describer and the glossary UI exist.
+- **2026-10-08: Agent types live in `store`.** `TableInfo` and related types are in `store`, so both `sqlingest` and `review` use them without JSON round-trips.
 
 ## Open questions / blockers
+- Re-introspection does not remove `rag.tables` rows for tables dropped from the source. Delete those by hand for now.
 - Docker Desktop has about 8 GB RAM, below Langfuse's recommended 16 GiB. It runs for now; raise it if Langfuse or ClickHouse get OOM-killed.

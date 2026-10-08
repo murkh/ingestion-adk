@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/cmd/launcher"
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/genai"
 
 	"ingestion-adk/internal/review"
+	"ingestion-adk/internal/sqlingest"
 	"ingestion-adk/internal/store"
 )
 
@@ -56,16 +58,33 @@ func main() {
 		log.Fatal(err)
 	}
 
+	src, err := pgxpool.New(ctx, mustEnv("SOURCE_DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.Ping(ctx); err != nil {
+		log.Fatalf("connect source db: %v", err)
+	}
+
 	ping, err := newPingAgent(llm)
+	if err != nil {
+		log.Fatal(err)
+	}
+	explorer, err := sqlingest.NewExplorer(llm, &sqlingest.Tools{Src: src, Store: st})
+	if err != nil {
+		log.Fatal(err)
+	}
+	loader, err := agent.NewMultiLoader(explorer, ping)
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	cfg := &launcher.Config{
 		SessionService: session.InMemoryService(),
-		AgentLoader:    agent.NewSingleLoader(ping),
+		AgentLoader:    loader,
 	}
-	rv := &review.Sublauncher{Store: st, LLMModel: llmName, LangfuseURL: mustEnv("LANGFUSE_URL")}
+	rv := &review.Sublauncher{Store: st, Src: src, LLMModel: llmName, LangfuseURL: mustEnv("LANGFUSE_URL")}
 	l := universal.NewLauncher(console.NewLauncher(), web.NewLauncher(rv, api.NewLauncher(), webui.NewLauncher()))
 	if err := l.Execute(ctx, cfg, os.Args[1:]); err != nil {
 		log.Fatalf("run failed: %v\n\n%s", err, l.CommandLineSyntax())
