@@ -1,0 +1,23 @@
+{{define "head"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · Ingestion review</title>
+<style>
+  :root { color-scheme: light dark; --muted: #888; --ok: #2a7a2a; --bad: #b42318; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 1100px; margin: 0 auto; padding: 16px; }
+  nav a { margin-right: 16px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #8884; vertical-align: top; }
+  .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); }
+  code, pre { font: 13px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<nav><strong>Ingestion review</strong> · <a href="/review/">Home</a><a href="/ui/">ADK web UI</a></nav>
+<main>
+{{end}}
+{{define "foot"}}</main>
+</body>
+</html>{{end}}

@@ -1,0 +1,5 @@
+.env
+/models/
+*.exe
+.codegraph/
+.claude/settings.local.json
