@@ -69,6 +69,15 @@ func TestDocAndGlossary(t *testing.T) {
 	if got, _ = s.Table(ctx, tbl); len(got.Doc.Questions) != 0 || got.Doc.Description != "Orders" {
 		t.Fatalf("after ResetQuestions: %+v", got.Doc)
 	}
+
+	if got.QAPairs != nil {
+		t.Fatalf("new table has pairs: %+v", got.QAPairs)
+	}
+	must(s.SaveQAPairs(ctx, tbl, "qa_ready", []QAPair{{Question: "How many?", SQL: "SELECT 1", Valid: true,
+		Repairs: []Repair{{SQL: "SELECT x", Error: "no column x", Fix: "use 1"}}}}))
+	if got, _ = s.Table(ctx, tbl); got.Status != "qa_ready" || len(got.QAPairs) != 1 || got.QAPairs[0].Repairs[0].Fix != "use 1" {
+		t.Fatalf("after SaveQAPairs: status %s, pairs %+v", got.Status, got.QAPairs)
+	}
 }
 
 func TestReplaceSourceAndSearch(t *testing.T) {

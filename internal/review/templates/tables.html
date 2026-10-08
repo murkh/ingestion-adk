@@ -17,7 +17,7 @@
     <td><a href="/review/tables/{{.Name}}"><code>{{.Name}}</code></a>{{with .Info.Comment}}<br><span class="muted">{{.}}</span>{{end}}</td>
     <td>{{.Info.RowEstimate}}</td>
     <td>{{len .Info.Columns}}</td>
-    <td>{{.Status}}{{if index $.Running .Name}} · <strong>describing…</strong>{{end}}{{with index $.Failed .Name}}<br><span class="bad">describe failed: {{.}}</span>{{end}}</td>
+    <td>{{.Status}}{{with index $.Running .Name}} · <strong>{{.}}…</strong>{{end}}{{with index $.Failed .Name}}<br><span class="bad">failed: {{.}}</span>{{end}}{{with .QAPairs}}<br><span class="muted">{{len .}} Q→SQL pairs</span>{{end}}</td>
     <td>
       <form method="post" action="/review/tables/{{.Name}}/include">
         {{if .Included}}<span class="ok">yes</span> <input type="hidden" name="included" value="false"><button>Exclude</button>

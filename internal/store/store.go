@@ -243,11 +243,31 @@ type GlossaryEntry struct {
 	Meaning string `json:"meaning"`
 }
 
+// QAPair is one question→SQL pair (an element of rag.tables.qa_pairs). Valid, Error and Preview come
+// from the last ValidateSQL run; Repairs lists the versions sql_repair replaced, oldest first.
+type QAPair struct {
+	Question string   `json:"question"`
+	SQL      string   `json:"sql"`
+	Valid    bool     `json:"valid"`
+	Error    string   `json:"error,omitempty"`
+	Preview  Rows     `json:"preview"`
+	Repairs  []Repair `json:"repairs,omitempty"`
+	Approved bool     `json:"approved"`
+}
+
+// Repair is a replaced SQL version, the validation error it had and the agent's explanation of the fix.
+type Repair struct {
+	SQL   string `json:"sql"`
+	Error string `json:"error"`
+	Fix   string `json:"fix"`
+}
+
 type Table struct {
 	Name      string
 	Included  bool
 	Info      TableInfo
 	Doc       *TableDoc
+	QAPairs   []QAPair
 	Status    string
 	UpdatedAt time.Time
 }
@@ -266,7 +286,7 @@ func (s *Store) UpsertTableInfos(ctx context.Context, infos []TableInfo) error {
 }
 
 func (s *Store) Tables(ctx context.Context) ([]Table, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, doc, status, updated_at FROM rag.tables ORDER BY name`)
+	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, doc, qa_pairs, status, updated_at FROM rag.tables ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +295,7 @@ func (s *Store) Tables(ctx context.Context) ([]Table, error) {
 
 // Table returns one rag.tables row; pgx.ErrNoRows if it does not exist.
 func (s *Store) Table(ctx context.Context, name string) (Table, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, doc, status, updated_at FROM rag.tables WHERE name = $1`, name)
+	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, doc, qa_pairs, status, updated_at FROM rag.tables WHERE name = $1`, name)
 	if err != nil {
 		return Table{}, err
 	}
@@ -315,6 +335,11 @@ func (s *Store) SaveDescription(ctx context.Context, name string, doc TableDoc) 
 	doc.Questions = nil
 	return s.updateTable(ctx, `status = 'described',
 		doc = $2::jsonb || jsonb_build_object('questions', coalesce(doc->'questions', '[]'))`, name, doc)
+}
+
+// SaveQAPairs replaces the table's Q→SQL pairs and sets its status (qa_ready or approved).
+func (s *Store) SaveQAPairs(ctx context.Context, name, status string, pairs []QAPair) error {
+	return s.updateTable(ctx, `qa_pairs = $2, status = $3`, name, pairs, status)
 }
 
 // SaveDoc stores a human-edited doc and upserts every answered question into the glossary

@@ -8,9 +8,9 @@
 
 <h2>Description</h2>
 {{with $.Error}}<p class="bad">{{.}}</p>{{end}}
-{{with $.Failed}}<p class="bad">Last describe run failed: {{.}}</p>{{end}}
-{{if $.Running}}
-<p><strong>Describing…</strong> <span class="muted">Refresh to follow progress; questions appear as the agent asks them.</span></p>
+{{with $.Failed}}<p class="bad">Last run failed: {{.}}</p>{{end}}
+{{with $.Running}}
+<p><strong>Running: {{.}}…</strong> <span class="muted">Refresh to follow progress.</span></p>
 {{else}}
 <div>
   {{if .Included}}<form class="inline" method="post" action="/review/tables/{{.Name}}/describe"><button>{{if .Doc}}Regenerate{{else}}Describe{{end}}</button></form>{{end}}
@@ -43,6 +43,62 @@
 {{range $.Glossary}}
 <p><code>{{.Scope}}</code> · {{.Term}}<br>→ {{.Meaning}}</p>
 {{else}}<p class="muted">none yet</p>{{end}}
+
+<h2>Question → SQL pairs</h2>
+{{if $.QA}}
+{{if not $.Running}}
+<div>
+  {{if .Included}}<form class="inline" method="post" action="/review/tables/{{.Name}}/qa"><button>{{if .QAPairs}}Regenerate pairs{{else}}Generate pairs{{end}}</button></form>{{end}}
+  {{if .QAPairs}}<form class="inline" method="post" action="/review/tables/{{.Name}}/approve-qa"><button>Approve table</button></form>{{end}}
+  <span class="muted">Generation validates every SQL and auto-repairs failures (2 attempts each). Regenerate keeps approved pairs and replaces the rest. Approve table keeps only approved pairs.</span>
+</div>
+{{end}}
+<ol>
+{{range $i, $p := .QAPairs}}
+<li>
+<form method="post" action="/review/tables/{{$.T.Name}}/pairs">
+  <input type="hidden" name="i" value="{{$i}}"><input type="hidden" name="orig" value="{{.Question}}">
+  <p>{{if .Valid}}<span class="ok">valid</span>{{else}}<span class="bad">invalid</span>{{end}}{{if .Approved}} · <strong class="ok">approved</strong>{{end}}</p>
+  <textarea name="question" rows="2" aria-label="Question">{{.Question}}</textarea>
+  <textarea name="sql" rows="6" class="code" spellcheck="false" aria-label="SQL">{{.SQL}}</textarea>
+  {{with .Error}}<p class="bad">{{.}}</p>{{end}}
+  {{if .Valid}}
+  <table>
+    <tr>{{range .Preview.Columns}}<th>{{.}}</th>{{end}}</tr>
+    {{range .Preview.Rows}}<tr>{{range .}}<td>{{if .}}{{.}}{{else}}<span class="muted">NULL</span>{{end}}</td>{{end}}</tr>
+    {{else}}<tr><td class="muted">0 rows</td></tr>{{end}}
+  </table>
+  {{if .Preview.Truncated}}<p class="muted">more rows not shown</p>{{end}}
+  {{end}}
+  {{with .Repairs}}
+  <details><summary>Repair history ({{len .}})</summary>
+    <ol>{{range .}}<li>
+      <pre>{{.SQL}}</pre>
+      <span class="bad">{{.Error}}</span><br>
+      Fix: {{.Fix}}
+    </li>{{end}}</ol>
+  </details>
+  {{end}}
+  {{if not $.Running}}
+  <button name="op" value="save">Save &amp; re-validate</button>
+  {{if .Valid}}{{if .Approved}}<button name="op" value="unapprove">Unapprove</button>{{else}}<button name="op" value="approve">Approve</button>{{end}}
+  {{else}}<button name="op" value="repair">Repair</button>{{end}}
+  <button name="op" value="delete">Delete</button>
+  {{end}}
+</form>
+</li>
+{{else}}<p class="muted">No pairs yet.</p>
+{{end}}
+</ol>
+{{if not $.Running}}
+<h3>Add a pair</h3>
+<form method="post" action="/review/tables/{{.Name}}/pairs">
+  <textarea name="question" rows="2" placeholder="Question" aria-label="New question" required></textarea>
+  <textarea name="sql" rows="4" class="code" spellcheck="false" placeholder="SELECT …" aria-label="New SQL" required></textarea>
+  <button name="op" value="add">Add &amp; validate</button>
+</form>
+{{end}}
+{{else}}<p class="muted">Approve the doc to generate pairs.</p>{{end}}
 
 <h2>Introspection</h2>
 <p>

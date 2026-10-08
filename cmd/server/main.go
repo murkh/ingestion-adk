@@ -80,7 +80,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	loader, err := agent.NewMultiLoader(explorer, describer, ping)
+	qaGen, err := sqlingest.NewQAGenerator(llm, tools)
+	if err != nil {
+		log.Fatal(err)
+	}
+	repair, err := sqlingest.NewSQLRepair(llm, tools)
+	if err != nil {
+		log.Fatal(err)
+	}
+	loader, err := agent.NewMultiLoader(explorer, describer, qaGen, repair, ping)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -89,7 +97,8 @@ func main() {
 		SessionService: session.InMemoryService(),
 		AgentLoader:    loader,
 	}
-	rv := &review.Sublauncher{Store: st, Src: src, Describer: describer, LLMModel: llmName, LangfuseURL: mustEnv("LANGFUSE_URL")}
+	rv := &review.Sublauncher{Store: st, Src: src, Tools: tools, Describer: describer, QAGenerator: qaGen, Repairer: repair,
+		LLMModel: llmName, LangfuseURL: mustEnv("LANGFUSE_URL")}
 	l := universal.NewLauncher(console.NewLauncher(), web.NewLauncher(rv, api.NewLauncher(), webui.NewLauncher()))
 	if err := l.Execute(ctx, cfg, os.Args[1:]); err != nil {
 		log.Fatalf("run failed: %v\n\n%s", err, l.CommandLineSyntax())

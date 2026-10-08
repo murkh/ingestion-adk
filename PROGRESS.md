@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-- **Current phase:** 3. Description agent + HITL
+- **Current phase:** 4. Q→SQL generation, validation, repair
 - **State:** awaiting validation
 - **Last updated:** 2026-10-08
 
@@ -86,7 +86,37 @@ Validated by user:
 Notes:
 
 ### Phase 4: Q→SQL generation, validation, repair
-- [ ] not started
+Tasks:
+- [x] `store.QAPair` / `store.Repair` stored in `rag.tables.qa_pairs`; `SaveQAPairs(table, status, pairs)`
+- [x] `qa_generator` agent: `{table?}` and `{doc?}` (the approved doc with column types) come from state. Glossary and related tables are reached through tools. It must test every SQL with `run_sql` and ends with `submit_pairs`.
+- [x] `sql_repair` agent: the question, failing SQL and Postgres error come in the user message. It ends with `submit_sql {sql, explanation}`.
+- [x] `Tools.ValidateSQL`: the same `runReadOnly` gate (SELECT/WITH only, included tables only, read-only tx, 5s timeout). Keeps a 3-row preview.
+- [x] `sqlingest.GenerateQA`: generate, validate each pair, and auto-repair invalid pairs up to 2× (4 pairs in parallel). Approved pairs are kept and the rest replaced (deduplicated by question). Status → `qa_ready`.
+- [x] Table page "Question → SQL pairs" (shown once the doc is approved):
+  - per pair: valid/invalid, error, row preview, repair history (replaced SQL, its error, the agent's fix);
+  - pair actions: Save & re-validate (clears approval), Repair (on demand, invalid only), Approve (valid only) / Unapprove, Delete;
+  - table actions: Add & validate a manual pair; Generate/Regenerate; Approve table (keeps only approved pairs, status `approved`).
+  - Every pair change sets status back to `qa_ready`.
+- [x] Background jobs are generalized (`describe`, `generate Q→SQL`, `repair`). There is one job per table at a time, and pair/doc actions are refused while one runs.
+- [x] `go vet ./... && go test ./...` passes. The store test now covers the `qa_pairs` round trip and ran against the live DB.
+
+Checked by Claude on the **demo DB, by mistake**; it still has to be redone on `wms3pl` (not a substitute for your validation):
+- `orders` and `customers` were described, answered and approved. Generation produced 8 pairs each, including joins (`orders`↔`customers` via FK-less `cust_id`) and glossary-based filters (`stat_cd <> 9`, region `E`). All 16 were valid on the first try, so **auto-repair during generation was not exercised live**; it uses the same `Repair` path as the button.
+- I added a manual pair with wrong column names (`channel`, `amount`, `status`). It was flagged invalid with the PG hint. Repair fixed it to `chnl`/`amt`/`stat_cd`, and the history shows the old SQL, its error and the fix.
+- Refusals work for: approving an invalid pair, Approve table with nothing approved, a stale pair index, an empty question/SQL, and any action while a job runs.
+- Editing an approved pair to broken SQL made it invalid and cleared its approval. After fixing it, deleting one pair and approving the table, only the 2 approved pairs remained and status was `approved`.
+- Langfuse has one trace per run (`qa <table>`, `repair <table>`, session = table) showing the tool calls (e.g. qa orders: 8× `run_sql`, 3× `get_glossary`, 3× `describe_table`).
+- Test state on the demo DB was wiped: all tables are back to `new` and the glossary is empty.
+
+User validates:
+- [x] Describe → answer → approve a table, then Generate pairs: about 8 pairs, including joins, using glossary meanings
+- [x] Invalid SQL triggers repair, and the repair history is visible (add a pair with wrong column names, then press Repair; or watch for auto-repairs during generation)
+- [x] A pair that can't be repaired stays flagged as invalid (e.g. SQL for a question the data cannot answer)
+- [x] Manual edits re-validate; Approve table leaves only approved pairs (status `approved`)
+- [x] Langfuse: `qa <table>` and `repair <table>` traces show the agents' tool calls
+
+Validated by user:
+Notes:
 
 ### Phase 5: Load SQL knowledge + search tester
 - [ ] not started
@@ -109,10 +139,15 @@ Notes:
 - **2026-10-08: Questions come only from `ask_human` (deviation).** The TableDoc output has no `questions[]`, so questions are never duplicated. `ask_human` also takes `table`, because the tool is not tied to a session. Each run drops the previous questions; answered ones are kept in the glossary, which the agent reads first.
 - **2026-10-08: Glossary keys.** scope = `schema.table` or `schema.table.column`, term = the question, meaning = the answer. `get_glossary(table)` returns the table's entries plus its columns' entries; `get_glossary(table.column)` returns the column's entries plus the table's. There are no global entries yet because nothing creates them.
 - **2026-10-08: Agent types live in `store`.** `TableInfo` and related types are in `store`, so both `sqlingest` and `review` use them without JSON round-trips.
+- **2026-10-08: `wms3pl` is the working source DB.** From now on, all runs and checks use `wms3pl` + `vectors_wms` (the `.env` defaults); the demo `source`/`vectors` DBs are not used. This also settles the earlier open question: sending `wms3pl` data to the Bedrock LLM and to local Langfuse is allowed. `TestSourceDB` is now DB-agnostic: it uses the first two introspected tables, with a `generate_series` query for truncation. It passes on `wms3pl`.
+- **2026-10-08: Phase 4 agents get all read-only tools (deviation).** `qa_generator` and `sql_repair` both use `Tools.All()` plus their submit tool. The plan gave each a subset, but `list_tables` helps find FK-less join partners and the extra tools cost nothing.
+- **2026-10-08: Repair input via user message.** `sql_repair` gets the question, SQL and error in the user message instead of state, so it can be tried as-is in `/ui/`.
+- **2026-10-08: Repair history semantics.** Each `repairs[]` entry is a *replaced* version: `{sql, error, fix}`, meaning this SQL failed with this error and the agent replaced it, explaining `fix`. An agent failure is recorded as an entry with an unchanged SQL. Manual edits are not recorded.
+- **2026-10-08: Validation preview.** `ValidateSQL` reuses `runReadOnly` (which reads up to 21 rows) and keeps 3 rows as the preview, rather than reading exactly 1 row. A query returning 0 rows counts as valid; the preview shows "0 rows" so the reviewer can judge.
+- **2026-10-08: Regenerate keeps approved pairs.** It replaces only unapproved ones, so accepted work is not lost. Approve table drops unapproved pairs.
 
 - **2026-10-08: Real source DB `wms3pl` added.** `gyco_tenant_wms3pl.sql` (pg_dump 16) was restored into DB `wms3pl` in the pgvector container, with its own vector DB `vectors_wms`. `source_ro` has SELECT on `public` only, so `oldpipe` (old pipeline artifacts, including 563 golden queries) stays hidden from the agents. ANALYZE has been run. It has 24 tables, 0 declared FKs and 0 comments. Introspection works (24 tables, 2.3s). Switch by setting `SOURCE_DATABASE_URL=postgres://source_ro:source_ro@localhost:5432/wms3pl` and `VECTOR_DATABASE_URL=postgres://postgres:postgres@localhost:5432/vectors_wms`. The restore is manual and not in initdb, so `docker compose down -v` wipes it.
 
 ## Open questions / blockers
-- `wms3pl` looks like real tenant data. Describing it sends sample rows and values to the Bedrock LLM and stores them in local Langfuse. Confirm that is allowed before running the describer on it.
 - Re-introspection does not remove `rag.tables` rows for tables dropped from the source. Delete those by hand for now.
 - Docker Desktop has about 8 GB RAM, below Langfuse's recommended 16 GiB. It runs for now; raise it if Langfuse or ClickHouse get OOM-killed.
