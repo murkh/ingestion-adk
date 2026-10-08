@@ -6,6 +6,10 @@
   <button>Run introspection</button>
   <span class="muted">Refreshes table info; keeps docs, Q→SQL pairs and include flags.</span>
 </form>
+<form method="post" action="/review/describe-pending">
+  <button>Describe all pending</button>
+  <span class="muted">Runs the describer on every included table with status <code>new</code>, 4 at a time, in the background. Refresh to follow progress.</span>
+</form>
 <table>
   <tr><th>Table</th><th>Rows (est.)</th><th>Columns</th><th>Status</th><th>Included</th><th>Updated</th></tr>
   {{range .Tables}}
@@ -13,7 +17,7 @@
     <td><a href="/review/tables/{{.Name}}"><code>{{.Name}}</code></a>{{with .Info.Comment}}<br><span class="muted">{{.}}</span>{{end}}</td>
     <td>{{.Info.RowEstimate}}</td>
     <td>{{len .Info.Columns}}</td>
-    <td>{{.Status}}</td>
+    <td>{{.Status}}{{if index $.Running .Name}} · <strong>describing…</strong>{{end}}{{with index $.Failed .Name}}<br><span class="bad">describe failed: {{.}}</span>{{end}}</td>
     <td>
       <form method="post" action="/review/tables/{{.Name}}/include">
         {{if .Included}}<span class="ok">yes</span> <input type="hidden" name="included" value="false"><button>Exclude</button>

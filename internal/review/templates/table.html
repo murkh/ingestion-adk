@@ -5,6 +5,46 @@
   {{with .Info.Comment}}{{.}} · {{end}}~{{.Info.RowEstimate}} rows · status <strong>{{.Status}}</strong> ·
   {{if .Included}}<span class="ok">included</span>{{else}}<span class="bad">excluded</span>{{end}}
 </p>
+
+<h2>Description</h2>
+{{with $.Error}}<p class="bad">{{.}}</p>{{end}}
+{{with $.Failed}}<p class="bad">Last describe run failed: {{.}}</p>{{end}}
+{{if $.Running}}
+<p><strong>Describing…</strong> <span class="muted">Refresh to follow progress; questions appear as the agent asks them.</span></p>
+{{else}}
+<div>
+  {{if .Included}}<form class="inline" method="post" action="/review/tables/{{.Name}}/describe"><button>{{if .Doc}}Regenerate{{else}}Describe{{end}}</button></form>{{end}}
+  {{if .Doc}}<form class="inline" method="post" action="/review/tables/{{.Name}}/approve"><button>Approve</button></form>{{end}}
+  <span class="muted">Regenerate re-runs the describer with the glossary below as context. Approve needs every question answered and saved.</span>
+</div>
+{{end}}
+{{with .Doc}}
+<form method="post" action="/review/tables/{{$.T.Name}}/doc">
+  <p><textarea name="description" rows="4" aria-label="Table description">{{.Description}}</textarea></p>
+  <table>
+    <tr><th>Column</th><th>Description</th></tr>
+    {{range .Columns}}
+    <tr><td><code>{{.Name}}</code></td><td><textarea name="col" rows="2" aria-label="Description of {{.Name}}">{{.Description}}</textarea></td></tr>
+    {{end}}
+  </table>
+  <h3>Questions from the agent</h3>
+  {{range .Questions}}
+  <p>
+    <strong>{{with .Column}}<code>{{.}}</code>: {{end}}{{.Question}}</strong>
+    {{with .Guess}}<br><span class="muted">Agent's guess: {{.}}</span>{{end}}
+    <textarea name="answer" rows="2" placeholder="Your answer" aria-label="Answer">{{.Answer}}</textarea>
+  </p>
+  {{else}}<p class="muted">No open questions.</p>{{end}}
+  {{if not $.Running}}<button>Save</button> <span class="muted">Answers are also saved to the glossary.</span>{{end}}
+</form>
+{{else}}<p class="muted">Not described yet.</p>{{end}}
+
+<h3>Glossary (human answers)</h3>
+{{range $.Glossary}}
+<p><code>{{.Scope}}</code> · {{.Term}}<br>→ {{.Meaning}}</p>
+{{else}}<p class="muted">none yet</p>{{end}}
+
+<h2>Introspection</h2>
 <p>
   Primary key: {{with .Info.PrimaryKey}}<code>{{range $i, $c := .}}{{if $i}}, {{end}}{{$c}}{{end}}</code>{{else}}<span class="muted">none</span>{{end}}
 </p>

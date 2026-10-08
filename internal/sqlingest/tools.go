@@ -177,6 +177,25 @@ type sqlArgs struct {
 	SQL string `json:"sql" jsonschema:"one read-only SELECT or WITH query; schema-qualify tables"`
 }
 
+type glossaryArgs struct {
+	Scope string `json:"scope" jsonschema:"table (public.orders) or table.column (public.orders.stat_cd); a table also returns its columns' entries"`
+}
+
+type askArgs struct {
+	Table    string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables"`
+	Column   string `json:"column" jsonschema:"column name, or empty for a question about the whole table"`
+	Question string `json:"question" jsonschema:"one specific question for a human who knows the data"`
+	Guess    string `json:"guess" jsonschema:"your best guess at the answer"`
+}
+
+type glossaryResult struct {
+	Entries []store.GlossaryEntry `json:"entries"`
+}
+
+type askResult struct {
+	Status string `json:"status"`
+}
+
 type tableSummary struct {
 	Name    string `json:"name"`
 	Summary string `json:"summary"`
@@ -280,7 +299,43 @@ func (t *Tools) runSQL(ctx agent.Context, a sqlArgs) (store.Rows, error) {
 	return runReadOnly(ctx, t.Src, scope, a.SQL)
 }
 
-// All returns the source-DB tools: list_tables, describe_table, sample_rows, column_profile, run_sql.
+func (t *Tools) getGlossary(ctx agent.Context, a glossaryArgs) (glossaryResult, error) {
+	e, err := t.Store.Glossary(ctx, a.Scope)
+	if e == nil {
+		e = []store.GlossaryEntry{}
+	}
+	return glossaryResult{Entries: e}, err
+}
+
+// askHuman records a question on the table's doc for the review page; it does not block.
+func (t *Tools) askHuman(ctx agent.Context, a askArgs) (askResult, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return askResult{}, err
+	}
+	info, err := lookup(scope, a.Table)
+	if err != nil {
+		return askResult{}, err
+	}
+	if a.Column != "" && !slices.ContainsFunc(info.Columns, func(c store.Column) bool { return c.Name == a.Column }) {
+		return askResult{}, fmt.Errorf("table %s has no column %q", a.Table, a.Column)
+	}
+	if strings.TrimSpace(a.Question) == "" {
+		return askResult{}, errors.New("question is empty")
+	}
+	if err := t.Store.AddQuestion(ctx, a.Table, store.Question{Column: a.Column, Question: a.Question, Guess: a.Guess}); err != nil {
+		return askResult{}, err
+	}
+	return askResult{Status: "recorded; a human will answer it in review, continue with your best guess marked (unconfirmed)"}, nil
+}
+
+// AskHuman returns the ask_human tool, kept out of All so chat agents do not file review questions.
+func (t *Tools) AskHuman() (tool.Tool, error) {
+	return functiontool.New(functiontool.Config{Name: "ask_human",
+		Description: "Records a question for a human reviewer about something the data does not settle (meaning of a code, unit or currency, an implicit relationship, the table's purpose). Does not wait for the answer."}, t.askHuman)
+}
+
+// All returns the read-only tools: list_tables, describe_table, sample_rows, column_profile, run_sql, get_glossary.
 func (t *Tools) All() ([]tool.Tool, error) {
 	var errs []error
 	mk := func(tl tool.Tool, err error) tool.Tool {
@@ -298,6 +353,8 @@ func (t *Tools) All() ([]tool.Tool, error) {
 			Description: "Exact profile of one column: row count, non-null count, distinct count, min/max (if orderable) and the 10 most frequent values."}, t.columnProfile)),
 		mk(functiontool.New(functiontool.Config{Name: "run_sql",
 			Description: "Runs one read-only SELECT/WITH query (5s timeout, at most 20 rows returned) and returns the rows, or the Postgres error with detail, hint and position so you can fix the query."}, t.runSQL)),
+		mk(functiontool.New(functiontool.Config{Name: "get_glossary",
+			Description: "Human answers to earlier questions about a table or column (term = the question, meaning = the answer). Treat them as facts."}, t.getGlossary)),
 	}
 	return tools, errors.Join(errs...)
 }

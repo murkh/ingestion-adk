@@ -217,10 +217,37 @@ type Rows struct {
 	Truncated bool        `json:"truncated,omitempty"`
 }
 
+// TableDoc is a table's documentation (rag.tables.doc): the describer's output plus the questions it
+// raised via ask_human, with the human answers.
+type TableDoc struct {
+	Description string      `json:"description"`
+	Columns     []ColumnDoc `json:"columns"`
+	Questions   []Question  `json:"questions,omitempty"`
+}
+
+type ColumnDoc struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type Question struct {
+	Column   string `json:"column,omitempty"` // empty = table-level
+	Question string `json:"question"`
+	Guess    string `json:"guess,omitempty"`
+	Answer   string `json:"answer,omitempty"`
+}
+
+type GlossaryEntry struct {
+	Scope   string `json:"scope"` // "schema.table" or "schema.table.column"
+	Term    string `json:"term"`
+	Meaning string `json:"meaning"`
+}
+
 type Table struct {
 	Name      string
 	Included  bool
 	Info      TableInfo
+	Doc       *TableDoc
 	Status    string
 	UpdatedAt time.Time
 }
@@ -239,7 +266,7 @@ func (s *Store) UpsertTableInfos(ctx context.Context, infos []TableInfo) error {
 }
 
 func (s *Store) Tables(ctx context.Context) ([]Table, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, status, updated_at FROM rag.tables ORDER BY name`)
+	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, doc, status, updated_at FROM rag.tables ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -248,19 +275,85 @@ func (s *Store) Tables(ctx context.Context) ([]Table, error) {
 
 // Table returns one rag.tables row; pgx.ErrNoRows if it does not exist.
 func (s *Store) Table(ctx context.Context, name string) (Table, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, status, updated_at FROM rag.tables WHERE name = $1`, name)
+	rows, err := s.Pool.Query(ctx, `SELECT name, included, info, doc, status, updated_at FROM rag.tables WHERE name = $1`, name)
 	if err != nil {
 		return Table{}, err
 	}
 	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[Table])
 }
 
-func (s *Store) SetIncluded(ctx context.Context, name string, included bool) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE rag.tables SET included = $2, updated_at = now() WHERE name = $1`, name, included)
+// updateTable runs one UPDATE on rag.tables WHERE name = $1 and fails if the table does not exist.
+func (s *Store) updateTable(ctx context.Context, set, name string, args ...any) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE rag.tables SET `+set+`, updated_at = now() WHERE name = $1`, append([]any{name}, args...)...)
 	if err == nil && tag.RowsAffected() != 1 {
 		err = fmt.Errorf("table %q not found", name)
 	}
 	return err
+}
+
+func (s *Store) SetIncluded(ctx context.Context, name string, included bool) error {
+	return s.updateTable(ctx, `included = $2`, name, included)
+}
+
+func (s *Store) SetStatus(ctx context.Context, name, status string) error {
+	return s.updateTable(ctx, `status = $2`, name, status)
+}
+
+// ResetQuestions drops the doc's questions before a describe run; answered ones live on in the glossary.
+func (s *Store) ResetQuestions(ctx context.Context, name string) error {
+	return s.updateTable(ctx, `doc = doc - 'questions'`, name)
+}
+
+// AddQuestion appends a question to the table's doc (creating the doc if needed).
+func (s *Store) AddQuestion(ctx context.Context, name string, q Question) error {
+	return s.updateTable(ctx, `doc = jsonb_set(coalesce(doc, '{}'), '{questions}',
+		coalesce(doc->'questions', '[]') || jsonb_build_array($2::jsonb))`, name, q)
+}
+
+// SaveDescription stores a describer result (status described), keeping the questions raised during the run.
+func (s *Store) SaveDescription(ctx context.Context, name string, doc TableDoc) error {
+	doc.Questions = nil
+	return s.updateTable(ctx, `status = 'described',
+		doc = $2::jsonb || jsonb_build_object('questions', coalesce(doc->'questions', '[]'))`, name, doc)
+}
+
+// SaveDoc stores a human-edited doc and upserts every answered question into the glossary
+// (scope = table, or table.column for column questions; term = question; meaning = answer).
+func (s *Store) SaveDoc(ctx context.Context, name string, doc TableDoc) error {
+	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE rag.tables SET doc = $2, updated_at = now() WHERE name = $1`, name, doc)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("table %q not found", name)
+		}
+		for _, q := range doc.Questions {
+			if q.Answer == "" {
+				continue
+			}
+			scope := name
+			if q.Column != "" {
+				scope += "." + q.Column
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO rag.glossary (scope, term, meaning) VALUES ($1, $2, $3)
+				ON CONFLICT (scope, term) DO UPDATE SET meaning = EXCLUDED.meaning`, scope, q.Question, q.Answer); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Glossary returns the entries for scope, everything under it (a table's columns) and above it
+// (the table, when scope is a column).
+func (s *Store) Glossary(ctx context.Context, scope string) ([]GlossaryEntry, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT scope, term, meaning FROM rag.glossary
+		WHERE scope = $1 OR starts_with(scope, $1 || '.') OR starts_with($1, scope || '.') ORDER BY scope, id`, scope)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[GlossaryEntry])
 }
 
 type Health struct {

@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-- **Current phase:** 2. Introspection + agent tools
+- **Current phase:** 3. Description agent + HITL
 - **State:** awaiting validation
 - **Last updated:** 2026-10-08
 
@@ -62,7 +62,28 @@ Validated by user:
 Notes:
 
 ### Phase 3: Description agent + HITL
-- [ ] not started
+Tasks:
+- [x] Tools `get_glossary(scope)` and `ask_human(table, column, question, guess)`. `ask_human` appends to `rag.tables.doc.questions` without blocking. It is given only to `describer`; `explorer` gets `get_glossary`.
+- [x] `describer` agent: `{table?}` from state, everything else via tools. It must probe joins and call `ask_human` for undocumented codes, units/currency, implicit relationships, cryptic names and staging-like purpose. It ends by calling `submit_doc`.
+- [x] `sqlingest.Describe`: drops the previous questions, runs the agent in one root span (`describe <table>`, session = table, tag `describe`), aligns column docs to the real columns, stores the doc and sets status `described`
+- [x] Table page: Describe/Regenerate, editable description and column descriptions, one answer box per question, glossary list, Save (answers → `rag.glossary`), Approve (blocked while any question is unanswered or a run is in progress)
+- [x] Tables page: "Describe all pending" (included + status `new`) runs in the background, 4 at a time. Running/failed state is shown on refresh.
+- [x] `go vet ./... && go test ./...` passes. The new store test (questions survive a run; glossary scoping) ran against the live DB.
+
+Checked by Claude (not a substitute for your validation):
+- `public.orders` run (GLM-4.7): one Langfuse trace `describe public.orders` (session `public.orders`) containing `get_glossary`, `describe_table`, `list_tables`, 4× `column_profile`, 2× `run_sql`, `sample_rows`, 3× `ask_human` and `submit_doc`
+- It raised questions for `stat_cd`, `chnl` and `amt`. It verified `cust_id` against `customers` with `run_sql` (all match) and did not ask about it.
+- Approve was refused with unanswered questions and with one answer blank. After all answers were saved, the glossary held 3 entries. Regenerate wrote them into the column docs as "(confirmed by glossary)", asked no new questions, and Approve then went through.
+- Test answers and the doc were wiped afterwards. All tables are back to `new`.
+
+User validates:
+- [x] `/review/tables` → Describe all pending: questions are raised for the seeded ambiguities (`stat_cd`, `chnl`, `amt`, `rgn`, FK-less `cust_id` if not provable, `stg_orders_import` purpose)
+- [x] Answer, Save, then Regenerate: answers appear in the regenerated docs and are not asked again
+- [x] Approve is blocked while a question is unanswered, and works once all are answered
+- [x] Langfuse: each describe run is one trace (session = table) showing the agent's tool calls
+
+Validated by user:
+Notes:
 
 ### Phase 4: Q→SQL generation, validation, repair
 - [ ] not started
@@ -84,8 +105,14 @@ Notes:
 - **2026-10-08: Table scope in `run_sql`.** `EXPLAIN (VERBOSE, FORMAT JSON)` lists every relation the query scans, and anything not included is refused. This is a relevance filter, not a security boundary: functions such as `query_to_xml` can reach other tables. The boundary is still the `source_ro` role plus the read-only transaction.
 - **2026-10-08: `run_sql` mechanics.** The query is wrapped as `SELECT * FROM (…) q LIMIT 21` on the extended protocol, which rules out multiple statements. Results are read in text format, so values look like psql output. Error positions are shifted back to the agent's own SQL.
 - **2026-10-08: `get_glossary` and `ask_human` moved to Phase 3.** They only make sense once the describer and the glossary UI exist.
+- **2026-10-08: Submit tool instead of OutputSchema for pipeline agents (deviation).** With OutputSchema (`response_format` json_schema), GLM-4.7 answered at once without calling any tool and invented a table. The describer now ends by calling `submit_doc`. The tool writes its args as JSON to state `output` and sets `SkipSummarization`, which ends the run. Phase 4 agents use the same `submitTool[T]`. Pipeline agents now need tool calling only; `ping` still uses OutputSchema.
+- **2026-10-08: Questions come only from `ask_human` (deviation).** The TableDoc output has no `questions[]`, so questions are never duplicated. `ask_human` also takes `table`, because the tool is not tied to a session. Each run drops the previous questions; answered ones are kept in the glossary, which the agent reads first.
+- **2026-10-08: Glossary keys.** scope = `schema.table` or `schema.table.column`, term = the question, meaning = the answer. `get_glossary(table)` returns the table's entries plus its columns' entries; `get_glossary(table.column)` returns the column's entries plus the table's. There are no global entries yet because nothing creates them.
 - **2026-10-08: Agent types live in `store`.** `TableInfo` and related types are in `store`, so both `sqlingest` and `review` use them without JSON round-trips.
 
+- **2026-10-08: Real source DB `wms3pl` added.** `gyco_tenant_wms3pl.sql` (pg_dump 16) was restored into DB `wms3pl` in the pgvector container, with its own vector DB `vectors_wms`. `source_ro` has SELECT on `public` only, so `oldpipe` (old pipeline artifacts, including 563 golden queries) stays hidden from the agents. ANALYZE has been run. It has 24 tables, 0 declared FKs and 0 comments. Introspection works (24 tables, 2.3s). Switch by setting `SOURCE_DATABASE_URL=postgres://source_ro:source_ro@localhost:5432/wms3pl` and `VECTOR_DATABASE_URL=postgres://postgres:postgres@localhost:5432/vectors_wms`. The restore is manual and not in initdb, so `docker compose down -v` wipes it.
+
 ## Open questions / blockers
+- `wms3pl` looks like real tenant data. Describing it sends sample rows and values to the Bedrock LLM and stores them in local Langfuse. Confirm that is allowed before running the describer on it.
 - Re-introspection does not remove `rag.tables` rows for tables dropped from the source. Delete those by hand for now.
 - Docker Desktop has about 8 GB RAM, below Langfuse's recommended 16 GiB. It runs for now; raise it if Langfuse or ClickHouse get OOM-killed.
