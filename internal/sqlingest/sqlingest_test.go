@@ -25,6 +25,25 @@ func TestCheckSelect(t *testing.T) {
 	}
 }
 
+func TestValueMeaning(t *testing.T) {
+	notes := []string{"Order status code. Values: 1=new, 2=shipped, 9=cancelled; 19 is unused.", "'Fast moving' = sells quickly"}
+	for value, want := range map[string]string{
+		"9":           "9=cancelled",
+		"19":          "19 is unused.",
+		"2":           "2=shipped",
+		"fast moving": "'Fast moving' = sells quickly",
+		"3":           "",
+		"new":         "Values: 1=new",
+	} {
+		if got := valueMeaning(value, notes); got != want {
+			t.Errorf("valueMeaning(%q) = %q, want %q", value, got, want)
+		}
+	}
+	if got := valueMeaning("4", []string{"values: 2, 4, 6"}); got != "" {
+		t.Errorf("bare value in a list got meaning %q", got)
+	}
+}
+
 // Needs a source DB with at least 2 tables in schema public: SOURCE_DATABASE_URL set, else skipped.
 // DB-agnostic: uses whatever tables introspection finds.
 func TestSourceDB(t *testing.T) {

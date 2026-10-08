@@ -60,12 +60,10 @@ func runReadOnly(ctx context.Context, src *pgxpool.Pool, scope map[string]store.
 	offset := len(explainPrefix) + len(wrapPrefix)
 	var out store.Rows
 	err = readOnly(ctx, src, func(tx pgx.Tx) error {
-		var plan any
-		if err := tx.QueryRow(ctx, explainPrefix+wrapped).Scan(&plan); err != nil {
+		rels, err := planRelations(ctx, tx, wrapped)
+		if err != nil {
 			return err
 		}
-		rels := map[string]bool{}
-		relations(plan, rels)
 		var bad []string
 		for r := range rels {
 			if _, ok := scope[r]; !ok {
@@ -85,6 +83,17 @@ func runReadOnly(ctx context.Context, src *pgxpool.Pool, scope map[string]store.
 		return err
 	})
 	return out, pgDetail(err, offset)
+}
+
+// planRelations returns "schema.table" for every relation sql scans, from its EXPLAIN plan.
+func planRelations(ctx context.Context, tx pgx.Tx, sql string) (map[string]bool, error) {
+	var plan any
+	if err := tx.QueryRow(ctx, explainPrefix+sql).Scan(&plan); err != nil {
+		return nil, err
+	}
+	rels := map[string]bool{}
+	relations(plan, rels)
+	return rels, nil
 }
 
 // relations collects "schema.table" for every relation scanned in an EXPLAIN (VERBOSE, FORMAT JSON) plan.

@@ -10,6 +10,10 @@
   <button>Describe all pending</button>
   <span class="muted">Runs the describer on every included table with status <code>new</code>, 4 at a time, in the background. Refresh to follow progress.</span>
 </form>
+<form method="post" action="/review/load-approved">
+  <button>Load approved</button>
+  <span class="muted">Embeds every included table with status <code>approved</code> (or <code>loaded</code>, to reload) into the vector store: table, columns, low-cardinality values and approved Q→SQL pairs. Try it at <a href="/review/search">Search</a>.</span>
+</form>
 <table>
   <tr><th>Table</th><th>Rows (est.)</th><th>Columns</th><th>Status</th><th>Included</th><th>Updated</th></tr>
   {{range .Tables}}

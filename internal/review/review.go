@@ -71,6 +71,8 @@ func (s *Sublauncher) SetupSubrouters(router *mux.Router, _ *launcher.Config) er
 	g.POST("/review/tables/:name/qa", s.generateQA)
 	g.POST("/review/tables/:name/pairs", s.editPair)
 	g.POST("/review/tables/:name/approve-qa", s.approveQA)
+	g.POST("/review/load-approved", s.loadApproved)
+	g.GET("/review/search", s.search)
 	router.PathPrefix("/review/").Handler(g)
 	return nil
 }
@@ -269,6 +271,55 @@ func (s *Sublauncher) describePending(c *gin.Context) {
 	}
 	s.describe(pending...)
 	c.Redirect(http.StatusSeeOther, "/review/tables")
+}
+
+// loadApproved embeds every included table with status approved (or loaded, to reload) in the background.
+func (s *Sublauncher) loadApproved(c *gin.Context) {
+	ts, err := s.Store.Tables(c)
+	if err != nil {
+		s.renderTables(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var names []string
+	for _, t := range ts {
+		if t.Included && (t.Status == "approved" || t.Status == "loaded") {
+			names = append(names, t.Name)
+		}
+	}
+	if len(names) == 0 {
+		s.renderTables(c, http.StatusBadRequest, "No included table has status approved or loaded.")
+		return
+	}
+	s.start("load", func(ctx context.Context, n string) error { return sqlingest.Load(ctx, s.Tools, n) }, names...)
+	c.Redirect(http.StatusSeeOther, "/review/tables")
+}
+
+// bgeQueryPrefix is the query instruction BAAI/bge-*-en-v1.5 models expect on retrieval queries (not on passages).
+const bgeQueryPrefix = "Represent this sentence for searching relevant passages: "
+
+var kinds = []string{"table", "column", "value", "qa_pair", "doc_chunk"}
+
+// search embeds the query and lists the k nearest rag.embeddings rows, optionally of one kind.
+func (s *Sublauncher) search(c *gin.Context) {
+	q, kind := strings.TrimSpace(c.Query("q")), c.Query("kind")
+	k, err := strconv.Atoi(c.DefaultQuery("k", "10"))
+	if err != nil || k < 1 || k > 100 {
+		k = 10
+	}
+	data := gin.H{"Title": "Search", "Q": q, "Kind": kind, "K": k, "Kinds": kinds}
+	counts, err := s.Store.KindCounts(c)
+	data["Counts"] = counts
+	if err == nil && q != "" {
+		filter := kinds
+		if slices.Contains(kinds, kind) {
+			filter = []string{kind}
+		}
+		data["Hits"], err = s.Store.Search(c, bgeQueryPrefix+q, filter, k)
+	}
+	if err != nil {
+		data["Error"] = err.Error()
+	}
+	c.HTML(http.StatusOK, "search.html", data)
 }
 
 func (s *Sublauncher) renderTables(c *gin.Context, status int, errMsg string) {

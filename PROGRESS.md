@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-- **Current phase:** 4. Q→SQL generation, validation, repair
+- **Current phase:** 5. Load SQL knowledge + search tester
 - **State:** awaiting validation
 - **Last updated:** 2026-10-08
 
@@ -119,7 +119,31 @@ Validated by user:
 Notes:
 
 ### Phase 5: Load SQL knowledge + search tester
-- [ ] not started
+Tasks:
+- [x] `sqlingest.Load(table)`: for an included table with status `approved`/`loaded`, `ReplaceSource` (source = table, kinds `table`/`column`/`value`/`qa_pair`) writes:
+  - `table`: `schema.table: <description>`;
+  - `column`: `schema.table.col (type): <description>`, metadata `{table, column}`;
+  - `value`: one per distinct low-card value, `schema.table.col = 'VALUE' (<meaning>)`, metadata `{table, column, value}`;
+  - `qa_pair`: content = question, metadata `{table, sql, tables}` (`tables` from the SQL's EXPLAIN plan).
+  - Status → `loaded`.
+- [x] Tables page: "Load approved" (included + `approved` or `loaded`) runs as a background `load` job, 4 at a time
+- [x] `/review/search`: query, kind filter (all or one), top-k; query gets the BGE prefix; shows distance, kind, source, content (+ SQL for pairs) and per-kind record counts. Nav link added.
+- [x] Fix: `embedBatch` 64 → 32. TEI rejects batches over its default `--max-client-batch-size` 32 (422); earlier phases never embedded more than 1 text at a time.
+- [x] `go vet ./... && go test ./...` passes. New `TestValueMeaning` (no DB).
+
+Checked by Claude on `wms3pl` (not a substitute for your validation):
+- `public.asn` with one manual approved pair (cancelled ASNs) → Load: status `loaded`; 1 table, 41 column, 258 value, 1 qa_pair records. Reload: same counts, new ids (idempotent).
+- Value records carry the doc's meaning, e.g. `public.asn.asn_status = 'cancelled' ('cancelled' (166 records) - shipment cancelled.)`. The qa_pair metadata has `tables: ["public.asn"]`.
+- Search "cancelled ASNs" (all kinds): the pair (0.117), then `asn_status = 'cancelled'` (0.210). Kind `column`, "when did the shipment arrive at the warehouse": `expected_arrival_date` first. An unknown kind falls back to all.
+- Test state wiped afterwards: `public.asn` back to `doc_approved` with no pairs, `rag.embeddings` empty. No `wms3pl` table has approved pairs yet, so a full load needs Phase 4 work first.
+
+User validates:
+- [x] Approve pairs for a few tables, then Load approved: tables become `loaded`; Search shows counts per kind (table, column, value, qa_pair)
+- [x] Sample questions return relevant hits (pairs, columns, coded values with meanings)
+- [x] Load approved again: counts unchanged (idempotent)
+
+Validated by user:
+Notes:
 
 ### Phase 6: Unstructured documents
 - [ ] not started
@@ -148,6 +172,11 @@ Notes:
 
 - **2026-10-08: Real source DB `wms3pl` added.** `gyco_tenant_wms3pl.sql` (pg_dump 16) was restored into DB `wms3pl` in the pgvector container, with its own vector DB `vectors_wms`. `source_ro` has SELECT on `public` only, so `oldpipe` (old pipeline artifacts, including 563 golden queries) stays hidden from the agents. ANALYZE has been run. It has 24 tables, 0 declared FKs and 0 comments. Introspection works (24 tables, 2.3s). Switch by setting `SOURCE_DATABASE_URL=postgres://source_ro:source_ro@localhost:5432/wms3pl` and `VECTOR_DATABASE_URL=postgres://postgres:postgres@localhost:5432/vectors_wms`. The restore is manual and not in initdb, so `docker compose down -v` wipes it.
 
+- **2026-10-08: Value meanings (deviation).** Glossary answers are free prose keyed by question, not by value, so the meaning is the first fragment (split on `,` `;` newline or sentence end) of the column doc, then the column's glossary answers, that names the value as a whole word and has other text. Naive by design (marked `ponytail:`); ask the describer for per-value meanings if value search needs it.
+- **2026-10-08: qa_pair `tables` at load time.** Computed from the SQL's EXPLAIN plan when loading (shared `planRelations` with `run_sql`), so no stored pair format change; a pair whose SQL no longer plans fails the load.
+- **2026-10-08: BGE query prefix is a constant in `review`.** It only fits `bge-*-en-v1.5`; make it config if the embed model changes.
+
 ## Open questions / blockers
+- Load does not remove records of tables that were loaded and later excluded or dropped. Delete those by hand (`DELETE FROM rag.embeddings WHERE source = …`).
 - Re-introspection does not remove `rag.tables` rows for tables dropped from the source. Delete those by hand for now.
 - Docker Desktop has about 8 GB RAM, below Langfuse's recommended 16 GiB. It runs for now; raise it if Langfuse or ClickHouse get OOM-killed.

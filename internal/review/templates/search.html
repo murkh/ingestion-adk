@@ -1,0 +1,27 @@
+{{template "head" .}}
+<h1>Search</h1>
+<p class="muted">Loaded records: {{range $i, $k := .Kinds}}{{if $i}} · {{end}}{{$k}} <strong>{{index $.Counts $k}}</strong>{{end}}</p>
+<form method="get" action="/review/search">
+  <input name="q" value="{{.Q}}" size="60" placeholder="Ask a question" aria-label="Query" required autofocus>
+  <label>Kind <select name="kind">
+    <option value="">all</option>
+    {{range .Kinds}}<option {{if eq . $.Kind}}selected{{end}}>{{.}}</option>{{end}}
+  </select></label>
+  <label>Top <input name="k" type="number" min="1" max="100" value="{{.K}}" style="width: 5em"></label>
+  <button>Search</button>
+</form>
+{{with .Error}}<p class="bad">{{.}}</p>{{end}}
+{{if .Q}}
+<table>
+  <tr><th>Distance</th><th>Kind</th><th>Source</th><th>Content</th></tr>
+  {{range .Hits}}
+  <tr>
+    <td>{{printf "%.3f" .Distance}}</td>
+    <td>{{.Kind}}</td>
+    <td><a href="/review/tables/{{.Source}}"><code>{{.Source}}</code></a></td>
+    <td>{{.Content}}{{with .Metadata.sql}}<pre>{{.}}</pre>{{end}}</td>
+  </tr>
+  {{else}}<tr><td colspan="4" class="muted">No results.</td></tr>{{end}}
+</table>
+{{end}}
+{{template "foot"}}

@@ -21,7 +21,7 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const embedBatch = 64
+const embedBatch = 32 // TEI's default --max-client-batch-size
 
 // Embedder calls an OpenAI-compatible /embeddings endpoint (TEI in local dev).
 type Embedder struct {
@@ -173,6 +173,19 @@ func (s *Store) Search(ctx context.Context, query string, kinds []string, k int)
 		err := r.Scan(&h.Kind, &h.Source, &h.Content, &h.Metadata, &h.Distance)
 		return h, err
 	})
+}
+
+// KindCounts returns the number of rag.embeddings rows per kind.
+func (s *Store) KindCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT kind, count(*) FROM rag.embeddings GROUP BY kind`)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]int64{}
+	var k string
+	var n int64
+	_, err = pgx.ForEachRow(rows, []any{&k, &n}, func() error { m[k] = n; return nil })
+	return m, err
 }
 
 // TableInfo is the deterministic introspection of one source table (rag.tables.info).
