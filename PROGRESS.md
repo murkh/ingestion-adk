@@ -1,9 +1,9 @@
 # Progress
 
 ## Status
-- **Current phase:** 5. Load SQL knowledge + search tester
+- **Current phase:** 6. Unstructured documents
 - **State:** awaiting validation
-- **Last updated:** 2026-10-08
+- **Last updated:** 2026-10-12
 
 ## Phases
 
@@ -146,7 +146,37 @@ Validated by user:
 Notes:
 
 ### Phase 6: Unstructured documents
-- [ ] not started
+Tasks:
+- [x] `docingest.Text(format, data)`:
+  - `pdf`: `ledongthuc/pdf`, text rebuilt from positioned glyphs (`Page.Content()`), pages joined by a blank line; a panic in the lib becomes an error; no text → "OCR is not supported" error;
+  - `docx`: `archive/zip` + `encoding/xml` (`w:t`, `w:tab`, `w:br`, blank line per `w:p`; `HeadingN` style → markdown `#`×N);
+  - `html`: `html-to-markdown/v2`; `text` (`.txt`/`.md`): raw; anything else → error.
+- [x] `FormatOf(name, contentType)` (Content-Type first, else extension) and `Fetch(url)` (30 s timeout, non-200 → error, 50 MB cap)
+- [x] `Split(text)`: sections at markdown headings, then blank-line paragraphs packed to ~1500 bytes with ~200 bytes overlap (word boundary); oversize paragraphs cut at whitespace. Heading → metadata.
+- [x] `Ingest(source, format, data)`: Text → Split → `ReplaceSource(source, ["doc_chunk"])`, metadata `{heading, chunk}`. NUL/invalid UTF-8 stripped. No chunks → error, so a bad re-upload never wipes a source.
+- [x] `store.SourceCounts(kind)` / `store.SourceRecords(kind, source)`
+- [x] `/review/docs`: upload a file or enter a URL (source = file name or URL), list sources with chunk count and load time, `?source=` chunk preview. Nav link added. Search links `doc_chunk` hits to the preview and shows their heading.
+- [x] `go vet ./... && go test ./...` passes. New `TestSplit` (size, overlap, headings, nothing lost) and `TestDocxText` (in-test zip). No DB.
+
+Checked by Claude, no DB/TEI (not a substitute for your validation):
+- Fetch → Text → Split on real inputs: go.dev Effective Go (HTML, 107 chunks, headings such as "Constants"), `README.md` (4 chunks, headings), arXiv 1706.03762 (PDF, 33 chunks), IRS W-4 (PDF, 26 chunks), a 1-page dummy PDF. `.png` → unsupported-format error; a 404 URL → `404 Not Found` error.
+- First PDF attempt used `GetPlainText`, which dropped word spaces ("AttentionIsAllYouNeed"); fixed by rebuilding text from glyph positions.
+
+Checked by Claude live on `vectors_wms` through `/review/docs` (not a substitute for your validation):
+- Uploads: `README.md` (4 chunks), a generated `policy.docx` (2 chunks, headings "Damaged goods" / "Cycle counts"), `dock.txt` (1), `labels.html` (2, preview shows "Pallet labels" / "Hazmat"). URLs: arXiv PDF (33 chunks, ~5 s), go.dev Effective Go (107 chunks, ~13 s, synchronous).
+- `pic.png` → 400 "unsupported format"; empty form → 400 "choose a file or enter a URL"; nothing written.
+- Search (kind `doc_chunk`, top hit): "how long are damaged pallets quarantined" → `policy.docx` (0.239); "what label goes on outbound pallets" → `labels.html` (0.266); "multi-head attention scaled dot product" → arXiv (top 3); "how to book a dock slot" → `dock.txt` (0.211).
+- Re-ingest of `README.md` and the arXiv URL: per-source counts and the SQL kinds (table 24, column 917, value 3823) unchanged; README rows got new ids.
+- Test chunks deleted afterwards (149 `doc_chunk` rows); SQL kinds untouched.
+
+User validates:
+- [x] `/review/docs`: ingest one each of PDF, DOCX, HTML file, TXT/MD and a URL; each lists with a chunk count and the preview shows headings and overlap
+- [x] An unsupported file (e.g. `.png`) is refused and nothing is written
+- [x] `/review/search`, kind `doc_chunk`: a question about a loaded doc returns its chunks; the source link opens the preview
+- [x] Ingest the same file/URL again: chunk count unchanged, other sources and SQL kinds untouched
+
+Validated by user:
+Notes:
 
 ## Decision log
 - **2026-10-08: OutputSchema with openaimodel (deviation).** adk-go injects the `set_model_response` tool only for Gemini models. With `openaimodel`, `OutputSchema` is sent as `response_format` json_schema alongside the tools. The LLM endpoint must support tools + `response_format` together, and `OutputKey` stores the raw JSON string, which we `json.Unmarshal`.
@@ -176,7 +206,15 @@ Notes:
 - **2026-10-08: qa_pair `tables` at load time.** Computed from the SQL's EXPLAIN plan when loading (shared `planRelations` with `run_sql`), so no stored pair format change; a pair whose SQL no longer plans fails the load.
 - **2026-10-08: BGE query prefix is a constant in `review`.** It only fits `bge-*-en-v1.5`; make it config if the embed model changes.
 
+- **2026-10-12: PDF text from glyph positions (deviation).** `GetPlainText` drops word spaces on many PDFs (e.g. LaTeX papers). `pageText` walks `Page.Content()` glyphs and inserts a space for an X gap > 0.15×font size, a newline for a Y change > 0.5×, a blank line for > 1.8×. Fixed thresholds (`ponytail:`); stream order, so multi-column pages may interleave. Some PDFs get a blank line per text line, and math fonts can yield junk glyphs; neither breaks chunking.
+- **2026-10-12: DOCX headings.** `HeadingN` paragraph styles become `#`×N lines so `Split` gets sections from DOCX too (the plan only said `w:t` + newline per `w:p`).
+- **2026-10-12: Doc source naming, no new table.** Source = uploaded file name or the URL; re-ingesting the same name replaces its chunks. The docs list comes from `rag.embeddings` grouped by source.
+- **2026-10-12: Synchronous ingest.** `/review/docs` POST runs Fetch/Text/Split/embed in the request (`ponytail:`); move to the background job runner if large docs time out.
+- **2026-10-12: Chunker named `Split`.** `Chunk` is the result type, so the function is `Split`.
+
 ## Open questions / blockers
+- No delete button for doc sources: `DELETE FROM rag.embeddings WHERE kind = 'doc_chunk' AND source = …`.
+- URL ingest fetches any URL the server can reach (no SSRF guard); fine while `/review/` is local-only.
 - Load does not remove records of tables that were loaded and later excluded or dropped. Delete those by hand (`DELETE FROM rag.embeddings WHERE source = …`).
 - Re-introspection does not remove `rag.tables` rows for tables dropped from the source. Delete those by hand for now.
 - Docker Desktop has about 8 GB RAM, below Langfuse's recommended 16 GiB. It runs for now; raise it if Langfuse or ClickHouse get OOM-killed.

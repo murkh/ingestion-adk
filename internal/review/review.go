@@ -6,8 +6,10 @@ import (
 	"embed"
 	"errors"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
 
+	"ingestion-adk/internal/docingest"
 	"ingestion-adk/internal/sqlingest"
 	"ingestion-adk/internal/store"
 )
@@ -73,6 +76,8 @@ func (s *Sublauncher) SetupSubrouters(router *mux.Router, _ *launcher.Config) er
 	g.POST("/review/tables/:name/approve-qa", s.approveQA)
 	g.POST("/review/load-approved", s.loadApproved)
 	g.GET("/review/search", s.search)
+	g.GET("/review/docs", s.docs)
+	g.POST("/review/docs", s.ingestDoc)
 	router.PathPrefix("/review/").Handler(g)
 	return nil
 }
@@ -320,6 +325,56 @@ func (s *Sublauncher) search(c *gin.Context) {
 		data["Error"] = err.Error()
 	}
 	c.HTML(http.StatusOK, "search.html", data)
+}
+
+func (s *Sublauncher) docs(c *gin.Context) { s.renderDocs(c, http.StatusOK, "") }
+
+// renderDocs lists the ingested documents and, with ?source=, that document's chunks.
+func (s *Sublauncher) renderDocs(c *gin.Context, status int, errMsg string) {
+	data := gin.H{"Title": "Docs", "Error": errMsg}
+	sources, err := s.Store.SourceCounts(c, "doc_chunk")
+	data["Sources"] = sources
+	if src := c.Query("source"); err == nil && src != "" {
+		data["Source"] = src
+		data["Chunks"], err = s.Store.SourceRecords(c, "doc_chunk", src)
+	}
+	if err != nil {
+		data["Error"] = err.Error()
+	}
+	c.HTML(status, "docs.html", data)
+}
+
+// ingestDoc ingests an uploaded file (source = file name) or a URL (source = the URL), replacing
+// that source's chunks.
+// ponytail: runs in the request; fine for typical docs on CPU TEI. Move to s.start if big docs time out.
+func (s *Sublauncher) ingestDoc(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, docingest.MaxBytes+1<<20)
+	var source, format string
+	var data []byte
+	var err error
+	if u := strings.TrimSpace(c.PostForm("url")); u != "" {
+		source = u
+		format, data, err = docingest.Fetch(c, u)
+	} else if fh, ferr := c.FormFile("file"); ferr == nil {
+		source, format = fh.Filename, docingest.FormatOf(fh.Filename, fh.Header.Get("Content-Type"))
+		var f io.ReadCloser
+		if f, err = fh.Open(); err == nil {
+			data, err = io.ReadAll(f)
+			f.Close()
+		}
+	} else if errors.Is(ferr, http.ErrMissingFile) {
+		err = errors.New("choose a file or enter a URL")
+	} else {
+		err = ferr
+	}
+	if err == nil {
+		_, err = docingest.Ingest(c, s.Store, source, format, data)
+	}
+	if err != nil {
+		s.renderDocs(c, http.StatusBadRequest, "Ingest failed: "+err.Error())
+		return
+	}
+	c.Redirect(http.StatusSeeOther, "/review/docs?source="+url.QueryEscape(source))
 }
 
 func (s *Sublauncher) renderTables(c *gin.Context, status int, errMsg string) {

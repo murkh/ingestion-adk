@@ -18,8 +18,8 @@
   <tr>
     <td>{{printf "%.3f" .Distance}}</td>
     <td>{{.Kind}}</td>
-    <td><a href="/review/tables/{{.Source}}"><code>{{.Source}}</code></a></td>
-    <td>{{.Content}}{{with .Metadata.sql}}<pre>{{.}}</pre>{{end}}</td>
+    <td>{{if eq .Kind "doc_chunk"}}<a href="/review/docs?source={{.Source}}">{{else}}<a href="/review/tables/{{.Source}}">{{end}}<code>{{.Source}}</code></a></td>
+    <td>{{with .Metadata.heading}}<strong>{{.}}</strong><br>{{end}}{{.Content}}{{with .Metadata.sql}}<pre>{{.}}</pre>{{end}}</td>
   </tr>
   {{else}}<tr><td colspan="4" class="muted">No results.</td></tr>{{end}}
 </table>

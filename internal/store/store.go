@@ -188,6 +188,32 @@ func (s *Store) KindCounts(ctx context.Context) (map[string]int64, error) {
 	return m, err
 }
 
+type SourceCount struct {
+	Source   string
+	Count    int64
+	LoadedAt time.Time
+}
+
+// SourceCounts lists the sources of one kind with their record counts.
+func (s *Store) SourceCounts(ctx context.Context, kind string) ([]SourceCount, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT source, count(*), max(created_at) FROM rag.embeddings
+		WHERE kind = $1 GROUP BY source ORDER BY source`, kind)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[SourceCount])
+}
+
+// SourceRecords returns the records of one kind and source in insertion order.
+func (s *Store) SourceRecords(ctx context.Context, kind, source string) ([]Record, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT kind, content, metadata FROM rag.embeddings
+		WHERE kind = $1 AND source = $2 ORDER BY id`, kind, source)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Record])
+}
+
 // TableInfo is the deterministic introspection of one source table (rag.tables.info).
 type TableInfo struct {
 	Schema      string       `json:"schema"`

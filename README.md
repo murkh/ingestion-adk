@@ -19,7 +19,7 @@ go run ./cmd/server web api webui review
 
 | URL | What |
 |---|---|
-| http://localhost:8080/review/ | Review pages: health, tables (introspection, include/exclude), table docs (describe, answer questions, approve), Q→SQL pairs (generate, validate, repair, approve), Load approved into pgvector, search tester |
+| http://localhost:8080/review/ | Review pages: health, tables (introspection, include/exclude), table docs (describe, answer questions, approve), Q→SQL pairs (generate, validate, repair, approve), Load approved into pgvector, document ingest (PDF/DOCX/HTML/TXT/MD/URL), search tester |
 | http://localhost:8080/ui/ | ADK web UI: chat with agents, events, state |
 | http://localhost:3000 | Langfuse (login `admin@local.dev` / `admin12345`) |
 | http://localhost:8081 | TEI embeddings (`BAAI/bge-small-en-v1.5`, 384 dims) |

@@ -1,0 +1,29 @@
+{{template "head" .}}
+<h1>Documents</h1>
+<form method="post" action="/review/docs" enctype="multipart/form-data">
+  <label>File <input type="file" name="file" accept=".pdf,.docx,.html,.htm,.txt,.md"></label>
+  or <label>URL <input name="url" type="url" size="50" placeholder="https://…"></label>
+  <button>Ingest</button>
+</form>
+<p class="muted">PDF, DOCX, HTML, TXT or MD, up to 50 MB. Ingesting the same file name or URL again replaces its chunks.</p>
+{{with .Error}}<p class="bad">{{.}}</p>{{end}}
+<table>
+  <tr><th>Source</th><th>Chunks</th><th>Loaded</th></tr>
+  {{range .Sources}}
+  <tr>
+    <td><a href="/review/docs?source={{.Source}}"><code>{{.Source}}</code></a></td>
+    <td>{{.Count}}</td>
+    <td>{{.LoadedAt.Format "2006-01-02 15:04"}}</td>
+  </tr>
+  {{else}}<tr><td colspan="3" class="muted">No documents yet.</td></tr>{{end}}
+</table>
+{{with .Source}}
+<h2><code>{{.}}</code></h2>
+<table>
+  <tr><th>#</th><th>Heading</th><th>Text</th></tr>
+  {{range $i, $c := $.Chunks}}
+  <tr><td>{{$i}}</td><td>{{$c.Metadata.heading}}</td><td><pre>{{$c.Content}}</pre></td></tr>
+  {{else}}<tr><td colspan="3" class="muted">No chunks for this source.</td></tr>{{end}}
+</table>
+{{end}}
+{{template "foot"}}
