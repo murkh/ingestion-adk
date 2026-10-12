@@ -3,3 +3,4 @@
 *.exe
 .codegraph/
 .claude/settings.local.json
+eval-out/
