@@ -299,11 +299,6 @@ func (s *Sublauncher) loadApproved(c *gin.Context) {
 	c.Redirect(http.StatusSeeOther, "/review/tables")
 }
 
-// bgeQueryPrefix is the query instruction BAAI/bge-*-en-v1.5 models expect on retrieval queries (not on passages).
-const bgeQueryPrefix = "Represent this sentence for searching relevant passages: "
-
-var kinds = []string{"table", "column", "value", "qa_pair", "doc_chunk"}
-
 // search embeds the query and lists the k nearest rag.embeddings rows, optionally of one kind.
 func (s *Sublauncher) search(c *gin.Context) {
 	q, kind := strings.TrimSpace(c.Query("q")), c.Query("kind")
@@ -311,15 +306,15 @@ func (s *Sublauncher) search(c *gin.Context) {
 	if err != nil || k < 1 || k > 100 {
 		k = 10
 	}
-	data := gin.H{"Title": "Search", "Q": q, "Kind": kind, "K": k, "Kinds": kinds}
+	data := gin.H{"Title": "Search", "Q": q, "Kind": kind, "K": k, "Kinds": store.Kinds}
 	counts, err := s.Store.KindCounts(c)
 	data["Counts"] = counts
 	if err == nil && q != "" {
-		filter := kinds
-		if slices.Contains(kinds, kind) {
+		filter := store.Kinds
+		if slices.Contains(store.Kinds, kind) {
 			filter = []string{kind}
 		}
-		data["Hits"], err = s.Store.Search(c, bgeQueryPrefix+q, filter, k)
+		data["Hits"], err = s.Store.Search(c, store.QueryPrefix+q, filter, k)
 	}
 	if err != nil {
 		data["Error"] = err.Error()

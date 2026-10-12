@@ -146,6 +146,12 @@ func (s *Store) ReplaceSource(ctx context.Context, source string, kinds []string
 	})
 }
 
+// QueryPrefix is the query instruction BAAI/bge-*-en-v1.5 models expect on retrieval queries (not on passages).
+const QueryPrefix = "Represent this sentence for searching relevant passages: "
+
+// Kinds are all rag.embeddings kinds.
+var Kinds = []string{"table", "column", "value", "qa_pair", "doc_chunk"}
+
 type Hit struct {
 	Kind     string
 	Source   string

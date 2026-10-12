@@ -88,7 +88,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	loader, err := agent.NewMultiLoader(explorer, describer, qaGen, repair, ping)
+	assistant, err := sqlingest.NewAssistant(llm, tools)
+	if err != nil {
+		log.Fatal(err)
+	}
+	loader, err := agent.NewMultiLoader(assistant, explorer, describer, qaGen, repair, ping)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-- **Current phase:** 6. Unstructured documents
+- **Current phase:** 7. User-facing chat agent (Phase 6 sign-off still pending)
 - **State:** awaiting validation
 - **Last updated:** 2026-10-12
 
@@ -178,6 +178,41 @@ User validates:
 Validated by user:
 Notes:
 
+### Phase 7: User-facing chat agent
+Tasks:
+- [x] `search_knowledge(query, kind?, k?)` tool (`Tools.Search()`, kept out of `All()`):
+  - semantic search over `rag.embeddings` with the BGE query prefix;
+  - empty kind = all kinds; an unknown kind errors with the valid list;
+  - k defaults to 8, max 20;
+  - returns kind/source/content/distance/metadata (minus `embed_model`).
+- [x] `assistant` agent (`sqlingest.NewAssistant`): `All()` + `search_knowledge`, no `ask_human`.
+  - It searches first. For data questions it adapts `qa_pair` SQL, uses column/value hits, aggregates in SQL and shows the SQL.
+  - For policy questions it answers from `doc_chunk` hits with source and heading. It says when neither source settles the question.
+- [x] Registered first in the MultiLoader, so `assistant` is the `/ui/` default.
+- [x] `bgeQueryPrefix`/`kinds` moved from `review` to `store.QueryPrefix`/`store.Kinds` (shared by `/review/search` and the tool).
+- [x] `go vet ./... && go test ./...` passes. No new unit test; the tool is thin glue over `store.Search`.
+
+Checked by Claude on `wms3pl` + `vectors_wms` via `/api/run`, with a test server on :8090 (not a substitute for your validation):
+- **`google.gemma-3-12b-it` (the current `.env` model) cannot drive any agent.** It writes tool calls as `tool_code` text instead of calling the tools. `explorer` fails the same way, so this is the model, not Phase 7. The checks below ran with `LLM_MODEL=zai.glm-4.7` as an env override; `.env` is unchanged.
+- "How many ASNs are cancelled?" → `search_knowledge` hit `asn_status = 'cancelled'` → `run_sql` → 166, with the SQL shown.
+- "How many sales orders are there per status?" → `search_knowledge` (all, then `qa_pair`: no hits) → `describe_table` → GROUP BY in SQL. It gave 8 statuses with counts and the lifecycle meanings from the value hits.
+- Mixed question with a test doc (`ops-handbook-test.md`): the doc answer (quarantine bay Q1, 72 h) cited source and heading "Damaged goods", plus `stock_adjustment` count 1767 via SQL.
+- "Average employee salary?" → searched and listed tables, then said there is no employee/salary data. No invented number.
+- Langfuse: one trace per turn, `invoke_agent assistant` → `generate_content` + `search_knowledge` / `run_sql` / … spans.
+- Not exercised: a `qa_pair` hit, because no table has approved pairs loaded (`qa_pair` count is 0); and an excluded-table refusal, because all 24 are included and it is the same `run_sql` gate checked in Phase 2.
+- Test doc chunks deleted afterwards; SQL kinds unchanged (table 24, column 917, value 3823).
+
+User validates:
+- [x] Switch `LLM_MODEL` to a tool-calling model (e.g. `zai.glm-4.7`), restart, and `/ui/` lists `assistant` first
+- [x] Data questions (counts by status/code, joins) return correct numbers with the SQL shown
+- [x] With approved pairs loaded: a question close to a pair reuses or adapts its SQL
+- [x] With a doc ingested: a policy question answers from it and cites source and heading
+- [x] A question neither source covers is declined without invented numbers
+- [x] Langfuse: each turn is one trace showing `search_knowledge` and the SQL tool calls
+
+Validated by user:
+Notes:
+
 ## Decision log
 - **2026-10-08: OutputSchema with openaimodel (deviation).** adk-go injects the `set_model_response` tool only for Gemini models. With `openaimodel`, `OutputSchema` is sent as `response_format` json_schema alongside the tools. The LLM endpoint must support tools + `response_format` together, and `OutputKey` stores the raw JSON string, which we `json.Unmarshal`.
 - **2026-10-08: OTLP traces only.** We use `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` instead of the generic `OTEL_EXPORTER_OTLP_ENDPOINT`. ADK builds a log exporter from the generic var, and Langfuse has no OTLP logs endpoint (it returned 404). The `Basic%20…` header encoding works.
@@ -211,6 +246,9 @@ Notes:
 - **2026-10-12: Doc source naming, no new table.** Source = uploaded file name or the URL; re-ingesting the same name replaces its chunks. The docs list comes from `rag.embeddings` grouped by source.
 - **2026-10-12: Synchronous ingest.** `/review/docs` POST runs Fetch/Text/Split/embed in the request (`ponytail:`); move to the background job runner if large docs time out.
 - **2026-10-12: Chunker named `Split`.** `Chunk` is the result type, so the function is `Split`.
+- **2026-10-12: One combined chat agent (deviation).** The plan had separate text-to-SQL and doc-RAG agents. The user chose one `assistant` agent so that mixed questions work from a single entry point. Chat lives in ADK `/ui/` only, with no `pg_trgm` value lookup (the agent uses `run_sql` ILIKE); add one if misspelled names fail.
+- **2026-10-12: BGE prefix and kinds live in `store`.** `store.QueryPrefix` and `store.Kinds` replace the `review` constants now that both `/review/search` and `search_knowledge` need them.
+- **2026-10-12: Agents need a tool-calling LLM.** `google.gemma-3-12b-it` on the Bedrock endpoint emits `tool_code` text instead of tool calls, so every tool-using agent stalls after its first turn. `zai.glm-4.7` works.
 
 ## Open questions / blockers
 - No delete button for doc sources: `DELETE FROM rag.embeddings WHERE kind = 'doc_chunk' AND source = …`.

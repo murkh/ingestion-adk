@@ -344,6 +344,59 @@ func (t *Tools) AskHuman() (tool.Tool, error) {
 		Description: "Records a question for a human reviewer about something the data does not settle (meaning of a code, unit or currency, an implicit relationship, the table's purpose). Does not wait for the answer."}, t.askHuman)
 }
 
+type searchArgs struct {
+	Query string `json:"query" jsonschema:"the question or phrase to look up"`
+	Kind  string `json:"kind,omitempty" jsonschema:"optional: table, column, value, qa_pair or doc_chunk; empty = all kinds"`
+	K     int    `json:"k,omitempty" jsonschema:"optional: number of hits, 1 to 20 (default 8)"`
+}
+
+type searchHit struct {
+	Kind     string         `json:"kind"`
+	Source   string         `json:"source"`
+	Content  string         `json:"content"`
+	Distance float64        `json:"distance"`
+	Metadata map[string]any `json:"metadata"`
+}
+
+type searchResult struct {
+	Hits []searchHit `json:"hits"`
+}
+
+func (t *Tools) searchKnowledge(ctx agent.Context, a searchArgs) (searchResult, error) {
+	if strings.TrimSpace(a.Query) == "" {
+		return searchResult{}, errors.New("query is empty")
+	}
+	kinds := store.Kinds
+	if a.Kind != "" {
+		if !slices.Contains(store.Kinds, a.Kind) {
+			return searchResult{}, fmt.Errorf("unknown kind %q; valid: %s (or empty for all)", a.Kind, strings.Join(store.Kinds, ", "))
+		}
+		kinds = []string{a.Kind}
+	}
+	k := 8
+	if a.K > 0 {
+		k = min(a.K, maxRows)
+	}
+	hits, err := t.Store.Search(ctx, store.QueryPrefix+a.Query, kinds, k)
+	if err != nil {
+		return searchResult{}, err
+	}
+	out := searchResult{Hits: make([]searchHit, len(hits))}
+	for i, h := range hits {
+		delete(h.Metadata, "embed_model")
+		out.Hits[i] = searchHit{Kind: h.Kind, Source: h.Source, Content: h.Content, Distance: h.Distance, Metadata: h.Metadata}
+	}
+	return out, nil
+}
+
+// Search returns the search_knowledge tool, kept out of All so the pipeline agents are unchanged.
+func (t *Tools) Search() (tool.Tool, error) {
+	return functiontool.New(functiontool.Config{Name: "search_knowledge",
+		Description: "Semantic search over the knowledge base: table and column descriptions, coded values with their meanings, " +
+			"approved question→SQL examples (metadata.sql) and document chunks (source = file or URL, metadata.heading). " +
+			"Lower distance = closer match."}, t.searchKnowledge)
+}
+
 // All returns the read-only tools: list_tables, describe_table, sample_rows, column_profile, run_sql, get_glossary.
 func (t *Tools) All() ([]tool.Tool, error) {
 	var errs []error

@@ -49,6 +49,43 @@ func NewExplorer(llm model.LLM, t *Tools) (agent.Agent, error) {
 	})
 }
 
+const assistantInstruction = `You answer users' questions about a warehouse business from two sources: its PostgreSQL
+database (through read-only SQL) and its ingested documents (policies, procedures, manuals).
+
+1. Always call search_knowledge with the user's question first. Hits are table and column descriptions, coded
+   values with their meanings, approved question→SQL examples (kind qa_pair, SQL in metadata.sql) and document
+   chunks (kind doc_chunk). Search again with other wording or a kind filter if the hits are not relevant.
+2. Questions about data (counts, totals, lists, statuses, dates):
+   - If a qa_pair hit asks the same or nearly the same question, start from its SQL and adapt it.
+   - Use column and value hits to pick the right columns and code values; check unclear codes with
+     get_glossary and columns with describe_table. Never guess what a code or unit means.
+   - Run the query with run_sql. It returns at most 20 rows, so aggregate in SQL (count, sum, group by)
+     rather than counting rows yourself. If it errors, fix the query and retry.
+   - Answer with the result in plain words, then show the SQL you ran.
+3. Questions about policies or procedures: answer from doc_chunk hits only, and cite each source and heading used.
+4. If a question needs both, use both.
+5. If neither the data nor the documents settle the question, say so plainly. Never invent numbers, codes,
+   units or policies. If a tool refuses a table, tell the user it is excluded or unknown.`
+
+// NewAssistant is the user-facing chat agent: knowledge search plus the read-only source-DB tools.
+func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
+	tools, err := t.All()
+	if err != nil {
+		return nil, err
+	}
+	search, err := t.Search()
+	if err != nil {
+		return nil, err
+	}
+	return llmagent.New(llmagent.Config{
+		Name:        "assistant",
+		Description: "Answers user questions from the database (via SQL) and the ingested documents.",
+		Model:       llm,
+		Instruction: assistantInstruction,
+		Tools:       append(tools, search),
+	})
+}
+
 // The only placeholder is the table, from session state; everything else comes through tools.
 const describerInstruction = `You document one table of a PostgreSQL source database for a text-to-SQL system.
 Table to describe: {table?}

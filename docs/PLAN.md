@@ -234,10 +234,14 @@ internal/review/templates/*.html  # embedded via //go:embed
 - `/review/docs`: file upload or URL, then load, chunk, embed and `ReplaceSource` (kind `doc_chunk`); lists sources with chunk counts and a chunk preview.
 - *User validates:* each format ingests, search returns relevant chunks, and re-ingest is idempotent.
 
-**Future (not in scope):** chat.
-- A text-to-SQL agent that reuses the Phase 2 tools, plus a `search_knowledge(query, kind)` tool over `rag.embeddings`.
-- A doc-RAG agent.
-- Both get registered in the MultiLoader, so chat works in `/ui/` with no extra UI work.
+**Phase 7: User-facing chat agent** (added 2026-10-12; replaces the "Future: chat" note)
+- One combined `assistant` agent, not separate text-to-SQL and doc-RAG agents. Its tools are the Phase 2 read-only tools plus `search_knowledge(query, kind?, k?)` over `rag.embeddings`.
+- It searches first, then:
+  - for data questions, adapts `qa_pair` SQL, uses column and value hits, runs SQL and shows it;
+  - for policy questions, answers from `doc_chunk` hits with source and heading.
+- It says so when neither source settles the question.
+- It is registered first in the MultiLoader, so it is the `/ui/` default. There is no new UI.
+- *User validates:* data, doc, mixed and unanswerable questions in `/ui/`, and the Langfuse traces.
 
 ## Risks / verify at phase start
 - `openaimodel` is experimental. `OutputSchema` relies on the injected `set_model_response` tool, so the LLM server must support tool calling. Verified in Phase 1 via the `ping` agent with a schema.
