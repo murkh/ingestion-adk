@@ -1,0 +1,83 @@
+package sqlingest
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"google.golang.org/genai"
+
+	"ingestion-adk/internal/store"
+)
+
+func TestAssembleCard(t *testing.T) {
+	if got := assembleCard(nil, nil, nil); got != "" {
+		t.Errorf("empty card = %q", got)
+	}
+	big := strings.Repeat("x", cardTokens*4/2) // two of these exceed the budget
+	got := assembleCard([]string{"t1 " + big, "t2 " + big, "t3"}, []string{"Q: q\nSQL: s"}, nil)
+	if !strings.Contains(got, "t1 ") || strings.Contains(got, "t2 ") || strings.Contains(got, "t3") ||
+		!strings.Contains(got, "<examples>\nQ: q\nSQL: s\n</examples>") || strings.Contains(got, "<documents>") {
+		t.Errorf("budget should drop the lowest-ranked tables only, got %d bytes:\n%.200s", len(got), got)
+	}
+}
+
+func TestPruneHistory(t *testing.T) {
+	resp := func(id string) *genai.Content {
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+			ID: id, Name: "run_sql", Response: map[string]any{"rows": "lots"}}}}}
+	}
+	in := []*genai.Content{
+		genai.NewContentFromText("q1", genai.RoleUser),
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "run_sql"}}}},
+		resp("c1"),
+		genai.NewContentFromText("answer 1", genai.RoleModel),
+		genai.NewContentFromText("q2", genai.RoleUser),
+		resp("c2"),
+	}
+	out := pruneHistory(in)
+	if r := out[2].Parts[0].FunctionResponse; r.ID != "c1" || r.Name != "run_sql" || r.Response["pruned"] == nil {
+		t.Errorf("old response not stubbed: %+v", r)
+	}
+	if in[2].Parts[0].FunctionResponse.Response["rows"] != "lots" {
+		t.Error("input was mutated")
+	}
+	if out[5] != in[5] || out[1] != in[1] || out[3] != in[3] {
+		t.Error("current-turn response, calls and answers must be kept as is")
+	}
+	if lastUserText(in) != 4 {
+		t.Errorf("lastUserText = %d, want 4", lastUserText(in))
+	}
+}
+
+func TestRenderTable(t *testing.T) {
+	var many []store.Value
+	for i := range 22 {
+		many = append(many, store.Value{Value: fmt.Sprint(i)})
+	}
+	info := store.TableInfo{Schema: "wms", Table: "orders", Comment: "db comment", RowEstimate: 2100,
+		Columns: []store.Column{
+			{Name: "id", Type: "bigint"},
+			{Name: "cust_id", Type: "integer", Comment: "customer"},
+			{Name: "status", Type: "text", Values: []store.Value{{Value: "A"}, {Value: strings.Repeat("x", 60)}}},
+			{Name: "zone", Type: "integer", Values: many},
+		},
+		PrimaryKey:  []string{"id"},
+		ForeignKeys: []store.ForeignKey{{Columns: []string{"cust_id"}, RefTable: "wms.customers", RefColumns: []string{"id"}}},
+		Samples:     store.Rows{Columns: []string{"id"}},
+	}
+	doc := &store.TableDoc{Description: "Customer orders.",
+		Columns: []store.ColumnDoc{{Name: "status", Description: strings.Repeat("long ", 12)}}}
+
+	want := "wms.orders (~2100 rows) — Customer orders.\n" +
+		"- id (bigint, PK)\n" +
+		"- cust_id (integer, FK -> wms.customers.id) — customer\n" +
+		"- status (text) [Values: 'A', '" + strings.Repeat("x", 49) + "…'] — " + strings.Repeat("long ", 9) + "long…\n" +
+		"- zone (integer) [Values: '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', … 2 more]"
+	if got := renderTable(info, doc); got != want {
+		t.Errorf("renderTable =\n%s\nwant\n%s", got, want)
+	}
+	if got := renderTable(info, nil); !strings.HasPrefix(got, "wms.orders (~2100 rows) — db comment\n") {
+		t.Errorf("no doc: header falls back to comment, got %q", strings.SplitN(got, "\n", 2)[0])
+	}
+}

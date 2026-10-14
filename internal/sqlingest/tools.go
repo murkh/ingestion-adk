@@ -308,6 +308,15 @@ func (t *Tools) runSQL(ctx agent.Context, a sqlArgs) (store.Rows, error) {
 	return runReadOnly(ctx, t.Src, scope, a.SQL)
 }
 
+// Query runs sql like the run_sql tool does, for callers outside an agent (the eval harness).
+func (t *Tools) Query(ctx context.Context, sql string) (store.Rows, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return store.Rows{}, err
+	}
+	return runReadOnly(ctx, t.Src, scope, sql)
+}
+
 func (t *Tools) getGlossary(ctx agent.Context, a glossaryArgs) (glossaryResult, error) {
 	e, err := t.Store.Glossary(ctx, a.Scope)
 	if e == nil {
@@ -419,4 +428,49 @@ func (t *Tools) All() ([]tool.Tool, error) {
 			Description: "Human answers to earlier questions about a table or column (term = the question, meaning = the answer). Treat them as facts."}, t.getGlossary)),
 	}
 	return tools, errors.Join(errs...)
+}
+
+type schemaText struct {
+	Schema string `json:"schema"`
+}
+
+// describeTableText is describe_table for the chat assistant: the compact renderTable text, no samples.
+func (t *Tools) describeTableText(ctx agent.Context, a tableArgs) (schemaText, error) {
+	scope, err := t.scope(ctx)
+	if err != nil {
+		return schemaText{}, err
+	}
+	info, err := lookup(scope, a.Table)
+	if err != nil {
+		return schemaText{}, err
+	}
+	tb, err := t.Store.Table(ctx, a.Table)
+	if err != nil {
+		return schemaText{}, err
+	}
+	return schemaText{renderTable(info, tb.Doc)}, nil
+}
+
+// Chat returns the chat assistant's tools: All with a compact describe_table, plus search_knowledge.
+// Tool names match All so traces and prompts stay stable.
+func (t *Tools) Chat() ([]tool.Tool, error) {
+	tools, err := t.All()
+	if err != nil {
+		return nil, err
+	}
+	describe, err := functiontool.New(functiontool.Config{Name: "describe_table",
+		Description: "Compact schema of one table: columns with types, primary/foreign keys, coded values of low-cardinality columns, and descriptions."}, t.describeTableText)
+	if err != nil {
+		return nil, err
+	}
+	search, err := t.Search()
+	if err != nil {
+		return nil, err
+	}
+	for i, tl := range tools {
+		if tl.Name() == "describe_table" {
+			tools[i] = describe
+		}
+	}
+	return append(tools, search), nil
 }
