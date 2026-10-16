@@ -1,0 +1,833 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# wms3pl S1 (single-table aggregation) — inbound and outbound flows
+# ──────────────────────────────────────────────────────────────────────────────
+# Conventions, tier definitions and the deviation policy live in s0-lookups.yaml.
+version: 1
+tenant: wms3pl
+tier: S1
+description: |
+  S1 (flows) — aggregations over the inbound chain (purchase_order, asn, grn) and
+  the outbound chain (sales_order, pick_list, packing, shipment, delivery,
+  returns). Covers workbook cases TC-120..TC-143 (inbound),
+  TC-153..TC-195 (outbound) and TC-202..TC-209 (reverse).
+
+queries:
+  # ─── Purchase orders ────────────────────────────────────────────────────
+  - id: "wms3pl-s1-073"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all suppliers by total active purchase order value, highest first."
+    original_question: "Which suppliers have the highest active purchase order value?"
+    ground_truth_sql: |
+      SELECT vendor_name AS supplier_name,
+             SUM(total_amount) AS purchase_order_value
+      FROM purchase_order
+      WHERE active_flag
+      GROUP BY vendor_name
+      ORDER BY purchase_order_value DESC, supplier_name;
+    correction_note: |
+      'Highest' left top-N unstated; gold returns all 36 vendors ranked (36 rows). Reworded; SQL unchanged.
+    key_columns: [supplier_name, purchase_order_value]
+    expected_row_count_range: [36, 36]
+    notes: |
+      TC-120. COLUMN-NAME DEVIATION (applies to every inbound case): the
+      workbook's supplier_name is vendor_name on purchase_order / grn.
+
+  - id: "wms3pl-s1-074"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active purchase order value by warehouse."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             SUM(total_amount) AS purchase_order_value
+      FROM purchase_order
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY purchase_order_value DESC;
+    key_columns: [warehouse_name, purchase_order_value]
+    expected_row_count_range: [7, 7]
+    notes: "TC-121. warehouse_name is denormalised on purchase_order — no join."
+
+  - id: "wms3pl-s1-075"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active purchase order value by client."
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             SUM(total_amount) AS purchase_order_value
+      FROM purchase_order
+      WHERE active_flag
+      GROUP BY company_name
+      ORDER BY purchase_order_value DESC, client_name;
+    key_columns: [client_name, purchase_order_value]
+    expected_row_count_range: [28, 28]
+    notes: "TC-122."
+
+  - id: "wms3pl-s1-077"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the active procurement value by payment terms?"
+    ground_truth_sql: |
+      SELECT payment_terms,
+             SUM(total_amount) AS purchase_order_value
+      FROM purchase_order
+      WHERE active_flag
+      GROUP BY payment_terms
+      ORDER BY purchase_order_value DESC, payment_terms;
+    key_columns: [payment_terms, purchase_order_value]
+    expected_row_count_range: [4, 4]
+    notes: "TC-124. 15/30/45/60 Days."
+
+  - id: "wms3pl-s1-078"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active purchase order count by Incoterm."
+    ground_truth_sql: |
+      SELECT incoterms,
+             COUNT(*) AS purchase_order_count
+      FROM purchase_order
+      WHERE active_flag
+      GROUP BY incoterms
+      ORDER BY purchase_order_count DESC, incoterms;
+    key_columns: [incoterms, purchase_order_count]
+    expected_row_count_range: [5, 5]
+    notes: "TC-125. CIF | DAP | EXW | FOB."
+
+  # ─── ASN ────────────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-080"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total active inbound ASN quantity by warehouse."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             SUM(total_quantity) AS asn_expected_quantity
+      FROM asn
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY asn_expected_quantity DESC;
+    key_columns: [warehouse_name, asn_expected_quantity]
+    expected_row_count_range: [7, 7]
+    notes: "TC-127."
+
+  - id: "wms3pl-s1-081"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank carriers, as recorded on the ASN, by total active ASN quantity, highest first."
+    original_question: "Which carriers handle the highest active ASN quantity?"
+    ground_truth_sql: |
+      SELECT carrier_name,
+             SUM(total_quantity) AS asn_expected_quantity
+      FROM asn
+      WHERE active_flag
+      GROUP BY carrier_name
+      ORDER BY asn_expected_quantity DESC, carrier_name;
+    correction_note: |
+      asn.carrier_name disagrees with carrier_master via carrier_id on most rows, so source matters; gold uses the denormalised asn.carrier_name and returns all 8 carriers. Reworded to say so; SQL unchanged (8 rows).
+    key_columns: [carrier_name, asn_expected_quantity]
+    expected_row_count_range: [8, 8]
+    notes: "TC-128. Inbound carrier ranking (8 carriers on the inbound leg)."
+
+  - id: "wms3pl-s1-082"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active ASN count by transport mode."
+    ground_truth_sql: |
+      SELECT transport_mode,
+             COUNT(*) AS asn_count
+      FROM asn
+      WHERE active_flag
+      GROUP BY transport_mode
+      ORDER BY asn_count DESC, transport_mode;
+    key_columns: [transport_mode, asn_count]
+    expected_row_count_range: [2, 2]
+    notes: "TC-129. Inbound modes are Road | Rail (outbound shipments use Road | Air)."
+
+  - id: "wms3pl-s1-083"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active ASN count by receiving dock."
+    original_question: "Show active ASN volume by receiving dock."
+    ground_truth_sql: |
+      SELECT dock_number,
+             COUNT(*) AS asn_count
+      FROM asn
+      WHERE active_flag
+      GROUP BY dock_number
+      ORDER BY asn_count DESC, dock_number;
+    correction_note: |
+      'Volume' was count-vs-sum ambiguous; gold is COUNT(*) per dock. Reworded; SQL unchanged (8 rows).
+    key_columns: [dock_number, asn_count]
+    expected_row_count_range: [8, 8]
+    notes: "TC-131. Dock-01..Dock-08."
+
+  # ─── GRN ────────────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-084"
+    tier: S1
+    tenant: wms3pl
+    question: "Show accepted, rejected, and damaged quantities by supplier."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT vendor_name AS supplier_name,
+             SUM(accepted_qty) AS accepted_qty,
+             SUM(rejected_qty) AS rejected_qty,
+             SUM(damaged_qty) AS damaged_qty
+      FROM grn
+      WHERE active_flag
+      GROUP BY vendor_name
+      ORDER BY accepted_qty DESC, supplier_name;
+    key_columns: [supplier_name, accepted_qty, rejected_qty, damaged_qty]
+    expected_row_count_range: [36, 36]
+    notes: "TC-136. Three measures in one vendor scorecard."
+
+  - id: "wms3pl-s1-085"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all warehouses by total accepted quantity across active GRNs, whatever their GRN status, highest first."
+    original_question: "Which warehouses received the highest accepted quantity through active GRNs?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             SUM(accepted_qty) AS accepted_qty
+      FROM grn
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY accepted_qty DESC;
+    correction_note: |
+      No GRN status is 'active' and every GRN has active_flag true; gold sums accepted_qty over all active_flag GRNs (not just posted/closed) for all 7 warehouses. Reworded; SQL unchanged (7 rows).
+    key_columns: [warehouse_name, accepted_qty]
+    expected_row_count_range: [7, 7]
+    notes: "TC-137."
+
+  - id: "wms3pl-s1-086"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active GRN count by quality status."
+    ground_truth_sql: |
+      SELECT quality_status,
+             COUNT(*) AS grn_count
+      FROM grn
+      WHERE active_flag
+      GROUP BY quality_status
+      ORDER BY grn_count DESC, quality_status;
+    key_columns: [quality_status, grn_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-139. Passed | Failed | Hold — the inbound QC outcome, not the stock quality_status."
+
+  - id: "wms3pl-s1-087"
+    tier: S1
+    tenant: wms3pl
+    question: "Show short and over-received quantities by supplier."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT vendor_name AS supplier_name,
+             SUM(short_qty) AS short_qty,
+             SUM(over_received_qty) AS over_received_qty
+      FROM grn
+      WHERE active_flag
+      GROUP BY vendor_name
+      ORDER BY short_qty DESC, supplier_name;
+    key_columns: [supplier_name, short_qty, over_received_qty]
+    expected_row_count_range: [36, 36]
+    notes: "TC-141. Vendor fill-accuracy scorecard."
+
+  - id: "wms3pl-s1-088"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank warehouse receivers by active GRN count."
+    ground_truth_sql: |
+      SELECT received_by,
+             COUNT(*) AS grn_count
+      FROM grn
+      WHERE active_flag
+      GROUP BY received_by
+      ORDER BY grn_count DESC, received_by;
+    key_columns: [received_by, grn_count]
+    expected_row_count_range: [2083, 2083]
+    notes: "TC-142."
+
+  - id: "wms3pl-s1-089"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total rejected quantity for every inspector, including inspectors with no rejections and records with no inspector recorded."
+    original_question: "Show rejected quantity by inspector."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT inspection_by,
+             SUM(rejected_qty) AS rejected_qty
+      FROM grn
+      WHERE active_flag
+      GROUP BY inspection_by
+      ORDER BY rejected_qty DESC, inspection_by;
+    correction_note: |
+      Gold keeps zero-rejection inspectors (1569 of the groups) and the NULL-inspector group (197 GRNs, rejected 75): 1921 rows. Reworded; SQL unchanged (1921 rows).
+    key_columns: [inspection_by, rejected_qty]
+    expected_row_count_range: [1921, 1921]
+    notes: "TC-143."
+
+  # ─── Sales orders ───────────────────────────────────────────────────────
+  - id: "wms3pl-s1-090"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active sales order count by sales channel."
+    ground_truth_sql: |
+      SELECT sales_channel,
+             COUNT(*) AS sales_order_count
+      FROM sales_order
+      WHERE active_flag
+      GROUP BY sales_channel
+      ORDER BY sales_order_count DESC, sales_channel;
+    key_columns: [sales_channel, sales_order_count]
+    expected_row_count_range: [6, 6]
+    notes: "TC-153. Six channels: Amazon | D2C Website | Flipkart | Myntra | Shopify | WooCommerce."
+
+  - id: "wms3pl-s1-091"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active sales order value by client."
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             SUM(total_amount) AS sales_order_value
+      FROM sales_order
+      WHERE active_flag
+      GROUP BY company_name
+      ORDER BY sales_order_value DESC, client_name;
+    key_columns: [client_name, sales_order_value]
+    expected_row_count_range: [95, 95]
+    notes: "TC-154."
+
+  - id: "wms3pl-s1-092"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active sales order count by warehouse."
+    original_question: "Show active sales order volume by warehouse."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             COUNT(*) AS sales_order_count
+      FROM sales_order
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY sales_order_count DESC;
+    correction_note: |
+      'Volume' was count-vs-sum ambiguous; gold is COUNT(*) per warehouse. Reworded; SQL unchanged (7 rows).
+    key_columns: [warehouse_name, sales_order_count]
+    expected_row_count_range: [7, 7]
+    notes: "TC-155."
+
+  - id: "wms3pl-s1-094"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active sales orders are allocated but not yet picked?"
+    ground_truth_sql: |
+      SELECT sales_order_no,
+             allocation_status,
+             pick_status,
+             pack_status,
+             shipment_status
+      FROM sales_order
+      WHERE active_flag
+        AND allocation_status = 'allocated'
+        AND pick_status = 'pending'
+      ORDER BY sales_order_no;
+    key_columns: [sales_order_no, allocation_status, pick_status]
+    expected_row_count_range: [176, 176]
+    notes: |
+      TC-157. Outbound funnel exception 1 of 3. The four stage columns are all
+      two-valued: allocation Allocated|Pending, pick/pack Completed|Pending,
+      shipment Dispatched|Pending.
+
+  - id: "wms3pl-s1-095"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active sales orders have completed picking but are still pending packing?"
+    ground_truth_sql: |
+      SELECT sales_order_no,
+             pick_status,
+             pack_status
+      FROM sales_order
+      WHERE active_flag
+        AND pick_status = 'completed'
+        AND pack_status = 'pending'
+      ORDER BY sales_order_no;
+    key_columns: [sales_order_no, pick_status, pack_status]
+    expected_row_count_range: [44, 44]
+    notes: "TC-158. Outbound funnel exception 2 of 3."
+
+  - id: "wms3pl-s1-096"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active sales orders are packed but not yet shipped?"
+    ground_truth_sql: |
+      SELECT sales_order_no,
+             pack_status,
+             shipment_status
+      FROM sales_order
+      WHERE active_flag
+        AND pack_status = 'completed'
+        AND shipment_status = 'pending'
+      ORDER BY sales_order_no;
+    key_columns: [sales_order_no, pack_status, shipment_status]
+    expected_row_count_range: [135, 135]
+    notes: "TC-159. Outbound funnel exception 3 of 3."
+
+  - id: "wms3pl-s1-097"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active sales order value by assigned carrier."
+    ground_truth_sql: |
+      SELECT carrier_name,
+             SUM(total_amount) AS sales_order_value
+      FROM sales_order
+      WHERE active_flag
+      GROUP BY carrier_name
+      ORDER BY sales_order_value DESC, carrier_name;
+    key_columns: [carrier_name, sales_order_value]
+    expected_row_count_range: [7, 7]
+    notes: "TC-160."
+
+  # ─── Picking ────────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-098"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank pickers by completed active pick list count."
+    ground_truth_sql: |
+      SELECT picker_name,
+             COUNT(*) AS pick_list_count
+      FROM pick_list
+      WHERE active_flag
+        AND pick_list_status = 'completed'
+      GROUP BY picker_name
+      ORDER BY pick_list_count DESC, picker_name;
+    key_columns: [picker_name, pick_list_count]
+    expected_row_count_range: [97, 97]
+    notes: "TC-163. Picker productivity."
+
+  - id: "wms3pl-s1-099"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the average completed picking duration by warehouse?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             AVG(pick_duration_minutes) AS avg_pick_duration_minutes
+      FROM pick_list
+      WHERE active_flag
+        AND pick_list_status = 'completed'
+      GROUP BY warehouse_name
+      ORDER BY avg_pick_duration_minutes DESC;
+    key_columns: [warehouse_name, avg_pick_duration_minutes]
+    expected_row_count_range: [7, 7]
+    notes: "TC-164. The completed-status gate matters — open picks have no duration."
+
+  - id: "wms3pl-s1-100"
+    tier: S1
+    tenant: wms3pl
+    question: "Show ordered, picked, and remaining quantities by warehouse."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             SUM(total_order_qty) AS ordered_qty,
+             SUM(picked_qty) AS picked_qty,
+             SUM(remaining_qty) AS remaining_qty
+      FROM pick_list
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY warehouse_name;
+    key_columns: [warehouse_name, ordered_qty, picked_qty, remaining_qty]
+    expected_row_count_range: [7, 7]
+    notes: "TC-165. Three measures; pick completeness by site."
+
+  - id: "wms3pl-s1-101"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all warehouse zones by completed picked quantity, highest first."
+    original_question: "Which warehouse zones have the highest completed picked quantity?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT zone_code,
+             SUM(picked_qty) AS picked_qty
+      FROM pick_list
+      WHERE active_flag
+        AND pick_list_status = 'completed'
+      GROUP BY zone_code
+      ORDER BY picked_qty DESC, zone_code;
+    correction_note: |
+      'Highest' left top-N unstated; gold returns all 6 zones ranked. Reworded; SQL unchanged (6 rows).
+    key_columns: [zone_code, picked_qty]
+    expected_row_count_range: [6, 6]
+    notes: "TC-167. pick_list.zone_code (process side), not inventory_master.zone_code."
+
+  - id: "wms3pl-s1-102"
+    tier: S1
+    tenant: wms3pl
+    question: "Show picked quantity and average picking duration by wave, with picks that have no wave grouped together."
+    original_question: "Show picked quantity and average picking duration by wave."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT wave_no,
+             SUM(picked_qty) AS picked_qty,
+             AVG(pick_duration_minutes) AS avg_pick_duration_minutes
+      FROM pick_list
+      WHERE active_flag
+      GROUP BY wave_no
+      ORDER BY picked_qty DESC, wave_no;
+    correction_note: |
+      Gold keeps one NULL-wave group among 1068 groups (1067 named waves + NULL). Reworded to say so; SQL unchanged (1068 rows).
+    key_columns: [wave_no, picked_qty, avg_pick_duration_minutes]
+    expected_row_count_range: [1068, 1068]
+    notes: "TC-168. Mixed SUM + AVG in one grouped result."
+
+  # ─── Packing ────────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-103"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank packers by completed active packing records."
+    ground_truth_sql: |
+      SELECT packer_name,
+             COUNT(*) AS packing_count
+      FROM packing
+      WHERE active_flag
+        AND packing_status = 'completed'
+      GROUP BY packer_name
+      ORDER BY packing_count DESC, packer_name;
+    key_columns: [packer_name, packing_count]
+    expected_row_count_range: [70, 70]
+    notes: "TC-172."
+
+  - id: "wms3pl-s1-104"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the average completed packing duration by warehouse?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             AVG(packing_duration_minutes) AS avg_packing_duration_minutes
+      FROM packing
+      WHERE active_flag
+        AND packing_status = 'completed'
+      GROUP BY warehouse_name
+      ORDER BY avg_packing_duration_minutes DESC;
+    key_columns: [warehouse_name, avg_packing_duration_minutes]
+    expected_row_count_range: [7, 7]
+    notes: "TC-173."
+
+  - id: "wms3pl-s1-105"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total carton count by package type."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT package_type,
+             SUM(carton_count) AS carton_count
+      FROM packing
+      WHERE active_flag
+      GROUP BY package_type
+      ORDER BY carton_count DESC, package_type;
+    key_columns: [package_type, carton_count]
+    expected_row_count_range: [3, 3]
+    notes: |
+      TC-176. packing.package_type (Corrugated Box | Envelope | Poly Mailer) — the
+      parcel format, distinct from product_master.package_type (Bottle | Box |
+      Carton | Jar | Pouch | Tube).
+
+  - id: "wms3pl-s1-106"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the average active package weight by carrier?"
+    ground_truth_sql: |
+      SELECT carrier_name,
+             AVG(package_weight_kg) AS avg_package_weight_kg
+      FROM packing
+      WHERE active_flag
+      GROUP BY carrier_name
+      ORDER BY avg_package_weight_kg DESC, carrier_name;
+    key_columns: [carrier_name, avg_package_weight_kg]
+    expected_row_count_range: [7, 7]
+    notes: "TC-177. packing carries its own denormalised carrier_name."
+
+  # ─── Shipments ──────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-107"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all carriers by number of active shipments, highest first."
+    original_question: "Which carriers handle the highest number of active shipments?"
+    ground_truth_sql: |
+      SELECT carrier_name,
+             COUNT(*) AS shipment_count
+      FROM shipment
+      WHERE active_flag
+      GROUP BY carrier_name
+      ORDER BY shipment_count DESC, carrier_name;
+    correction_note: |
+      'Highest' left top-N unstated; gold returns all 7 carriers ranked. Reworded; SQL unchanged (7 rows).
+    key_columns: [carrier_name, shipment_count]
+    expected_row_count_range: [7, 7]
+    notes: "TC-181."
+
+  - id: "wms3pl-s1-108"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active shipment value by warehouse."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             SUM(shipment_value) AS shipment_value
+      FROM shipment
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY shipment_value DESC;
+    key_columns: [warehouse_name, shipment_value]
+    expected_row_count_range: [7, 7]
+    notes: "TC-182."
+
+  - id: "wms3pl-s1-109"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active shipment count by transport mode."
+    ground_truth_sql: |
+      SELECT transport_mode,
+             COUNT(*) AS shipment_count
+      FROM shipment
+      WHERE active_flag
+      GROUP BY transport_mode
+      ORDER BY shipment_count DESC, transport_mode;
+    key_columns: [transport_mode, shipment_count]
+    expected_row_count_range: [2, 2]
+    notes: "TC-183. Outbound modes: Road | Air."
+
+  - id: "wms3pl-s1-110"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active shipments were delivered after their expected delivery date?"
+    ground_truth_sql: |
+      SELECT shipment_no,
+             expected_delivery_date,
+             actual_delivery_date
+      FROM shipment
+      WHERE active_flag
+        AND actual_delivery_date IS NOT NULL
+        AND actual_delivery_date > expected_delivery_date
+      ORDER BY shipment_no;
+    key_columns: [shipment_no, expected_delivery_date, actual_delivery_date]
+    expected_row_count_range: [4010, 4010]
+    notes: "TC-184. Late-delivery exception; the IS NOT NULL guard keeps undelivered shipments out."
+
+  - id: "wms3pl-s1-111"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active shipment count by dispatch dock, counting every shipment regardless of delivery status."
+    original_question: "Show active shipment count by dispatch dock."
+    ground_truth_sql: |
+      SELECT dispatch_dock,
+             COUNT(*) AS shipment_count
+      FROM shipment
+      WHERE active_flag
+      GROUP BY dispatch_dock
+      ORDER BY shipment_count DESC, dispatch_dock;
+    correction_note: |
+      'Active' = active_flag (dataset convention), not in-flight; in-flight only would be ~50 per dock vs ~4000 under the gold. Reworded; SQL unchanged (9 rows).
+    key_columns: [dispatch_dock, shipment_count]
+    expected_row_count_range: [9, 9]
+    notes: "TC-186. Outbound dock load; asn.dock_number is the inbound equivalent."
+
+  - id: "wms3pl-s1-112"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active shipment value by delivery state."
+    ground_truth_sql: |
+      SELECT delivery_state,
+             SUM(shipment_value) AS shipment_value
+      FROM shipment
+      WHERE active_flag
+      GROUP BY delivery_state
+      ORDER BY shipment_value DESC, delivery_state;
+    key_columns: [delivery_state, shipment_value]
+    expected_row_count_range: [21, 21]
+    notes: "TC-187."
+
+  # ─── Delivery ───────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-113"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the active delivery success rate by carrier?"
+    ground_truth_sql: |
+      SELECT carrier_name,
+             COUNT(*) FILTER (WHERE delivery_result = 'delivered') AS delivered_count,
+             COUNT(*) AS delivery_count,
+             COUNT(*) FILTER (WHERE delivery_result = 'delivered')::numeric
+               / NULLIF(COUNT(*), 0) * 100 AS success_rate_pct
+      FROM delivery
+      WHERE active_flag
+      GROUP BY carrier_name
+      ORDER BY success_rate_pct DESC, carrier_name;
+    key_columns: [carrier_name, success_rate_pct]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-191. Rate = filtered count over total count. delivery_result is
+      Delivered | Failed, so the complement is the failure rate.
+
+  - id: "wms3pl-s1-114"
+    tier: S1
+    tenant: wms3pl
+    question: "Show failed active delivery count by city and failure reason."
+    ground_truth_sql: |
+      SELECT delivery_city,
+             failure_reason,
+             COUNT(*) AS delivery_count
+      FROM delivery
+      WHERE active_flag
+        AND delivery_result = 'failed'
+      GROUP BY delivery_city, failure_reason
+      ORDER BY delivery_count DESC, delivery_city, failure_reason;
+    key_columns: [delivery_city, failure_reason, delivery_count]
+    expected_row_count_range: [262, 262]
+    notes: "TC-192. Five failure reasons in the data."
+
+  - id: "wms3pl-s1-115"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank delivery agents by delivery success rate over active deliveries, only agents with at least 5 deliveries; show the top 20, ties broken alphabetically by agent name."
+    original_question: "Rank delivery agents by active delivery success rate."
+    ground_truth_sql: |
+      SELECT delivery_agent_name,
+             COUNT(*) AS delivery_count,
+             COUNT(*) FILTER (WHERE delivery_result = 'delivered')::numeric
+               / NULLIF(COUNT(*), 0) * 100 AS success_rate_pct
+      FROM delivery
+      WHERE active_flag
+      GROUP BY delivery_agent_name
+      HAVING COUNT(*) >= 5
+      ORDER BY success_rate_pct DESC, delivery_agent_name
+      LIMIT 20;
+    correction_note: |
+      Question gave no threshold, top-N or tie-break; 355 agents tie at 100%, so gold picks the first 20 alphabetically. Reworded; SQL unchanged (20 rows).
+    key_columns: [delivery_agent_name, success_rate_pct]
+    expected_row_count_range: [20, 20]
+    notes: |
+      TC-193. Agent scorecard — same rate shape as TC-191, different grain. Two
+      guards the raw workbook spec lacks: delivery_agent_name has 15,809 distinct
+      values, so (a) an ungated GROUP BY exceeds the 10,000-row guardrail cap and
+      could never exec-match, and (b) agents with one or two deliveries produce
+      meaningless 0%/100% rates. HAVING COUNT(*) >= 5 plus a top-20 LIMIT makes
+      it a real ranking.
+
+  - id: "wms3pl-s1-116"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active delivery count by number of delivery attempts."
+    ground_truth_sql: |
+      SELECT delivery_attempt_count,
+             COUNT(*) AS delivery_count
+      FROM delivery
+      WHERE active_flag
+      GROUP BY delivery_attempt_count
+      ORDER BY delivery_attempt_count;
+    key_columns: [delivery_attempt_count, delivery_count]
+    expected_row_count_range: [4, 4]
+    notes: "TC-195. Numeric grouping key ordered by the key, not the count."
+
+  # ─── Returns ────────────────────────────────────────────────────────────
+  - id: "wms3pl-s1-117"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active return count by return type."
+    ground_truth_sql: |
+      SELECT return_type,
+             COUNT(*) AS return_count
+      FROM returns
+      WHERE active_flag
+      GROUP BY return_type
+      ORDER BY return_count DESC, return_type;
+    key_columns: [return_type, return_count]
+    expected_row_count_range: [2, 2]
+    notes: "TC-202. Customer Return | RTO."
+
+  - id: "wms3pl-s1-118"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all active return reasons by number of returns, most common first."
+    original_question: "What are the most common active return reasons?"
+    ground_truth_sql: |
+      SELECT return_reason,
+             COUNT(*) AS return_count
+      FROM returns
+      WHERE active_flag
+      GROUP BY return_reason
+      ORDER BY return_count DESC, return_reason;
+    correction_note: |
+      'Most common' left top-N unstated; gold returns all 7 reasons ranked. Reworded; SQL unchanged (7 rows).
+    key_columns: [return_reason, return_count]
+    expected_row_count_range: [7, 7]
+    notes: "TC-203. Seven reasons; return_reason_code is the coded twin."
+
+  - id: "wms3pl-s1-119"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active return value by client."
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             SUM(return_value) AS return_value
+      FROM returns
+      WHERE active_flag
+      GROUP BY company_name
+      ORDER BY return_value DESC, client_name;
+    key_columns: [client_name, return_value]
+    expected_row_count_range: [83, 83]
+    notes: "TC-204."
+
+  - id: "wms3pl-s1-120"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active return count by warehouse."
+    original_question: "Show active return volume by warehouse."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             COUNT(*) AS return_count
+      FROM returns
+      WHERE active_flag
+      GROUP BY warehouse_name
+      ORDER BY return_count DESC;
+    correction_note: |
+      'Volume' was count-vs-sum ambiguous; gold is COUNT(*) per warehouse. Reworded; SQL unchanged (7 rows).
+    key_columns: [warehouse_name, return_count]
+    expected_row_count_range: [7, 7]
+    notes: "TC-205."
+
+  - id: "wms3pl-s1-121"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active return count by disposition."
+    ground_truth_sql: |
+      SELECT disposition,
+             COUNT(*) AS return_count
+      FROM returns
+      WHERE active_flag
+      GROUP BY disposition
+      ORDER BY return_count DESC, disposition;
+    key_columns: [disposition, return_count]
+    expected_row_count_range: [6, 6]
+    notes: "TC-209. Restock | Refurbish | Repair | Return to Vendor | Scrap."

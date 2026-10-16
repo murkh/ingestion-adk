@@ -21,6 +21,18 @@ func rows(cols []string, vals ...[]string) store.Rows {
 	return r
 }
 
+func TestCheckRows(t *testing.T) {
+	for _, c := range []struct {
+		n   int
+		rng []int
+		ok  bool
+	}{{0, nil, false}, {0, []int{0, 5}, false}, {3, nil, true}, {3, []int{1, 5}, true}, {6, []int{1, 5}, false}, {1, []int{2, 5}, false}} {
+		if err := checkRows(c.n, c.rng); (err == nil) != c.ok {
+			t.Errorf("checkRows(%d, %v) = %v, want ok=%v", c.n, c.rng, err, c.ok)
+		}
+	}
+}
+
 func TestAnswerSQL(t *testing.T) {
 	ans := "There are 6339 rows.\n\n```sql\nSELECT a FROM t\n```\n\nTotal:\n```SQL\nSELECT count(*) FROM t\n```"
 	if m := answerSQL.FindStringSubmatch(ans); m == nil || m[1] != "SELECT a FROM t\n" {

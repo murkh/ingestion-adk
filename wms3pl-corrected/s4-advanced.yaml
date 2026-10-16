@@ -1,0 +1,771 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# wms3pl S4 (four- to six-table join) eval queries
+# ──────────────────────────────────────────────────────────────────────────────
+# Conventions, tier definitions, the deviation policy, the TWO-HOP SKU rule and
+# the 10,000-row guardrail rule live in s0-lookups.yaml / s2-joins.yaml.
+# Grain discipline (pre-aggregate each fact before joining) is explained in
+# s3-multi-join.yaml and applies with full force here.
+version: 1
+tenant: wms3pl
+tier: S4
+description: |
+  S4 — the full-lifecycle joins: order -> pick -> pack -> ship -> deliver ->
+  return, and the four-way value comparisons across inbound, stock and outbound.
+  Covers workbook cases TC-198..TC-200, TC-231..TC-238, TC-242, TC-245/246.
+
+queries:
+  - id: "wms3pl-s4-001"
+    tier: S4
+    tenant: wms3pl
+    question: "For active orders that completed the full pick, pack, dispatch and delivery chain (all four timestamps recorded), show average time spent in picking, packing, dispatch waiting, and final delivery by warehouse."
+    original_question: "For completed active orders, show average time spent in picking, packing, dispatch waiting, and final delivery by warehouse."
+    ground_truth_sql: |
+      SELECT so.warehouse_name,
+             AVG(EXTRACT(EPOCH FROM (pl.pick_end_time - so.sales_order_date)) / 3600)
+               AS avg_order_to_pick_hours,
+             AVG(EXTRACT(EPOCH FROM (pk.packing_end_time - pl.pick_end_time)) / 3600)
+               AS avg_pick_to_pack_hours,
+             AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - pk.packing_end_time)) / 3600)
+               AS avg_pack_to_dispatch_hours,
+             AVG(d.actual_delivery_date - s.shipment_date) AS avg_dispatch_to_delivery_days
+      FROM sales_order so
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      JOIN delivery d ON d.shipment_id = s.shipment_id
+      WHERE so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND d.active_flag
+        AND pl.pick_end_time IS NOT NULL
+        AND pk.packing_end_time IS NOT NULL
+        AND s.dispatch_date_time IS NOT NULL
+        AND d.actual_delivery_date IS NOT NULL
+      GROUP BY so.warehouse_name
+      ORDER BY so.warehouse_name;
+    key_columns: [warehouse_name, avg_order_to_pick_hours, avg_pick_to_pack_hours, avg_pack_to_dispatch_hours]
+    expected_row_count_range: [7, 7]
+    correction_note: |
+      Question reworded only (SQL unchanged, 7 rows): there is no order-level
+      "completed" filter in the gold; "completed" means the order has pick end,
+      packing end, dispatch and actual delivery timestamps all present.
+    notes: |
+      TC-198. Five-table stage-cycle-time analysis. The final leg mixes a date
+      (actual_delivery_date) with a date (shipment_date) so it is a plain day
+      count, while the earlier legs are timestamp intervals — hours.
+
+  - id: "wms3pl-s4-002"
+    tier: S4
+    tenant: wms3pl
+    question: "How many active orders have a complete lifecycle chain, and how many of those have inconsistent statuses across sales order, pick list, packing, shipment and delivery?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS lifecycle_order_count,
+             COUNT(*) FILTER (
+               WHERE (d.delivery_status = 'delivered' AND s.shipment_status NOT IN ('dispatched', 'delivered', 'closed'))
+                  OR (s.shipment_status IN ('dispatched', 'delivered', 'closed') AND pk.packing_status <> 'completed')
+                  OR (pk.packing_status = 'completed' AND pl.pick_list_status <> 'completed')
+                  OR (pl.pick_list_status = 'completed' AND so.allocation_status <> 'allocated')
+             ) AS inconsistent_lifecycle_count
+      FROM sales_order so
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      JOIN delivery d ON d.shipment_id = s.shipment_id
+      WHERE so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND d.active_flag;
+    original_sql: |
+      SELECT COUNT(*) AS lifecycle_order_count,
+             COUNT(*) FILTER (
+               WHERE (d.delivery_status = 'delivered' AND s.shipment_status NOT IN ('dispatched', 'delivered', 'closed'))
+                  OR (s.shipment_status = 'dispatched' AND pk.packing_status <> 'completed')
+                  OR (pk.packing_status = 'completed' AND pl.pick_list_status <> 'completed')
+                  OR (pl.pick_list_status = 'completed' AND so.allocation_status <> 'allocated')
+             ) AS inconsistent_lifecycle_count
+      FROM sales_order so
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      JOIN delivery d ON d.shipment_id = s.shipment_id
+      WHERE so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND d.active_flag;
+    correction_note: |
+      The shipment/packing rule only flagged shipments still 'dispatched' with
+      packing not completed, so the gold was 0 inconsistent of 34,273 lifecycle
+      orders. In the data every shipment is delivered or closed (none remain
+      'dispatched'), and 413 chains (310 delivered + 103 closed) have a cancelled
+      packing, i.e. a shipment that went out without completed packing. Rule
+      widened to shipment_status IN ('dispatched','delivered','closed').
+      Population unchanged at 34,273; inconsistent count 0 -> 413.
+    key_columns: [lifecycle_order_count, inconsistent_lifecycle_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-199. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s4-003"
+    tier: S4
+    tenant: wms3pl
+    question: "Compare active sales order value, shipment value, and COD amount by sales channel."
+    ground_truth_sql: |
+      SELECT so.sales_channel,
+             SUM(so.total_amount) AS sales_order_value,
+             SUM(s.shipment_value) AS shipment_value,
+             SUM(d.cod_amount) AS cod_amount
+      FROM sales_order so
+      JOIN packing pk ON pk.sales_order_id = so.sales_order_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      JOIN delivery d ON d.shipment_id = s.shipment_id
+      WHERE so.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND d.active_flag
+      GROUP BY so.sales_channel
+      ORDER BY sales_order_value DESC, so.sales_channel;
+    key_columns: [sales_channel, sales_order_value, shipment_value, cod_amount]
+    expected_row_count_range: [6, 6]
+    notes: |
+      TC-200. Four tables. The chain is effectively 1:1:1 downstream of the order
+      (one packing per order, one shipment per packing, one delivery per
+      shipment), so a direct SUM does not double-count here — but the same shape
+      on a fan-out chain would need CTEs.
+
+  - id: "wms3pl-s4-004"
+    tier: S4
+    tenant: wms3pl
+    question: "Which posted or closed GRNs, with their purchase order, have an accepted quantity different from the linked inventory transaction quantity?"
+    original_question: "Which completed inbound records have accepted GRN quantity different from the linked inventory transaction quantity?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT po.purchase_order_no,
+             g.grn_number,
+             g.accepted_qty,
+             it.transaction_qty
+      FROM purchase_order po
+      JOIN asn a ON a.purchase_order_id = po.purchase_order_id
+      JOIN grn g ON g.asn_id = a.asn_id
+      JOIN inventory_transaction it ON it.transaction_id = g.inventory_transaction_id
+      WHERE po.active_flag
+        AND a.active_flag
+        AND g.active_flag
+        AND g.grn_status IN ('posted', 'closed')
+        AND g.accepted_qty <> it.transaction_qty
+      ORDER BY g.grn_number;
+    original_sql: |
+      SELECT po.purchase_order_no,
+             g.accepted_qty,
+             it.transaction_qty,
+             it.transaction_status
+      FROM purchase_order po
+      JOIN asn a ON a.purchase_order_id = po.purchase_order_id
+      JOIN grn g ON g.asn_id = a.asn_id
+      JOIN inventory_transaction it ON it.transaction_id = g.inventory_transaction_id
+      WHERE po.active_flag
+        AND a.active_flag
+        AND g.active_flag
+        AND it.transaction_status = 'posted'
+        AND g.accepted_qty <> it.transaction_qty
+      ORDER BY po.purchase_order_no
+      LIMIT 5000;
+    correction_note: |
+      "Completed" was mapped to the linked transaction's status ('posted'), not
+      the GRN's own status, and the result was at purchase-order grain (2,210
+      rows, GRN status ignored so draft/cancelled/receiving GRNs leaked in).
+      Completed GRNs are grn_status IN ('posted','closed') (1,252 + 411 active
+      rows). Now one row per GRN. Rows 2,210 -> 1,662.
+      The PO -> ASN -> GRN -> transaction chain is kept so the case stays a
+      4-table join (same 1,662 rows as GRN + transaction alone).
+    key_columns: [purchase_order_no, grn_number, accepted_qty, transaction_qty]
+    expected_row_count_range: [1662, 1662]
+    notes: "TC-231. Four-table inbound posting validation, PO through to the stock ledger."
+
+  - id: "wms3pl-s4-005"
+    tier: S4
+    tenant: wms3pl
+    question: "Which dispatched active orders have shipment-linked inventory transaction quantity inconsistent with packed quantity?"
+    ground_truth_sql: |
+      SELECT so.sales_order_no,
+             pl.picked_qty,
+             pk.total_quantity AS packed_quantity,
+             s.shipment_status,
+             it.transaction_qty
+      FROM sales_order so
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      JOIN inventory_transaction it ON it.transaction_id = s.inventory_transaction_id
+      WHERE so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND s.shipment_status = 'dispatched'
+        AND pk.total_quantity <> ABS(it.transaction_qty)
+      ORDER BY so.sales_order_no
+      LIMIT 5000;
+    key_columns: [sales_order_no, packed_quantity, transaction_qty]
+    expected_row_count_range: [36, 36]
+    notes: |
+      TC-232. Five tables. ABS() on the ledger quantity because outbound movements
+      are stored negative while the packed quantity is positive — comparing them
+      raw would flag every row.
+
+  - id: "wms3pl-s4-006"
+    tier: S4
+    tenant: wms3pl
+    question: "For active orders with a full pick, pack, shipment and delivery chain, show order count, successful (delivered) deliveries, and subsequent return count and value by sales channel."
+    original_question: "Show completed outbound orders, successful deliveries, and subsequent return count and value by sales channel."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT so.sales_channel,
+             COUNT(DISTINCT so.sales_order_id) AS order_count,
+             COUNT(DISTINCT d.delivery_id) FILTER (WHERE d.delivery_result = 'delivered')
+               AS delivered_count,
+             COUNT(DISTINCT r.return_id) AS return_count,
+             SUM(r.return_value) AS return_value
+      FROM sales_order so
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      JOIN delivery d ON d.shipment_id = s.shipment_id
+      LEFT JOIN returns r ON r.delivery_id = d.delivery_id AND r.active_flag
+      WHERE so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND d.active_flag
+      GROUP BY so.sales_channel
+      ORDER BY order_count DESC, so.sales_channel;
+    key_columns: [sales_channel, order_count, delivered_count, return_count, return_value]
+    expected_row_count_range: [6, 6]
+    correction_note: |
+      Question reworded only (SQL unchanged, 6 rows): the gold has no "completed"
+      order status filter; the population is orders with an active chain through
+      to a delivery record.
+    notes: |
+      TC-233. The six-table case — the whole outbound lifecycle. LEFT JOIN on
+      returns so channels with no returns keep their order counts; COUNT DISTINCT
+      throughout because the return join fans out orders.
+
+  - id: "wms3pl-s4-007"
+    tier: S4
+    tenant: wms3pl
+    question: "Compare total inventory value, shipment value, and delivery success rate (delivered deliveries as a percentage of delivery records) by active warehouse."
+    original_question: "Compare total inventory value, shipment value, and delivery success rate by active warehouse."
+    ground_truth_sql: |
+      WITH inv AS (
+        SELECT warehouse_id,
+               SUM(inventory_value) AS inventory_value
+        FROM inventory_master
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      ship AS (
+        SELECT s.warehouse_id,
+               SUM(s.shipment_value) AS shipment_value,
+               COUNT(DISTINCT d.delivery_id) AS delivery_count,
+               COUNT(DISTINCT d.delivery_id) FILTER (WHERE d.delivery_result = 'delivered')
+                 AS delivered_count
+        FROM shipment s
+        LEFT JOIN delivery d ON d.shipment_id = s.shipment_id AND d.active_flag
+        WHERE s.active_flag
+        GROUP BY s.warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             i.inventory_value,
+             sh.shipment_value,
+             sh.delivered_count::numeric / NULLIF(sh.delivery_count, 0) * 100
+               AS delivery_success_rate_pct
+      FROM warehouse_master wm
+      JOIN inv i ON i.warehouse_id = wm.warehouse_id
+      JOIN ship sh ON sh.warehouse_id = wm.warehouse_id
+      WHERE wm.warehouse_status = 'active'
+        AND wm.active_flag
+      ORDER BY i.inventory_value DESC;
+    original_sql: |
+      WITH inv AS (
+        SELECT warehouse_id,
+               SUM(inventory_value) AS inventory_value
+        FROM inventory_master
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      ship AS (
+        SELECT s.warehouse_id,
+               SUM(s.shipment_value) AS shipment_value,
+               COUNT(DISTINCT d.delivery_id) AS delivery_count,
+               COUNT(DISTINCT d.delivery_id) FILTER (WHERE d.delivery_result = 'delivered')
+                 AS delivered_count
+        FROM shipment s
+        LEFT JOIN delivery d ON d.shipment_id = s.shipment_id AND d.active_flag
+        WHERE s.active_flag
+        GROUP BY s.warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             i.inventory_value,
+             sh.shipment_value,
+             sh.delivered_count::numeric / NULLIF(sh.delivery_count, 0) * 100
+               AS delivery_success_rate_pct
+      FROM warehouse_master wm
+      JOIN inv i ON i.warehouse_id = wm.warehouse_id
+      JOIN ship sh ON sh.warehouse_id = wm.warehouse_id
+      WHERE wm.active_flag
+      ORDER BY i.inventory_value DESC;
+    correction_note: |
+      "Active warehouse" now = warehouse_status = 'active' AND active_flag (as
+      s0-001..003); previously active_flag only. Lucknow (maintenance) was
+      already dropped by the inventory/shipment joins, so rows 7 -> 7. Question
+      reworded: success rate = delivered / delivery records (shipments without a
+      delivery record are not in the denominator).
+    key_columns: [warehouse_name, inventory_value, shipment_value, delivery_success_rate_pct]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-234. Four tables, two independent facts per warehouse (stock and
+      shipments) — both pre-aggregated, otherwise inventory_value is multiplied by
+      the shipment count.
+
+  - id: "wms3pl-s4-008"
+    tier: S4
+    tenant: wms3pl
+    question: "For each active client, compare sales order value, delivery success rate (delivered deliveries as a percentage of delivery records), and return value."
+    original_question: "For each active client, compare sales order value, delivery success rate, and return value."
+    ground_truth_sql: |
+      WITH orders AS (
+        SELECT so.company_id,
+               SUM(so.total_amount) AS sales_order_value,
+               COUNT(DISTINCT d.delivery_id) AS delivery_count,
+               COUNT(DISTINCT d.delivery_id) FILTER (WHERE d.delivery_result = 'delivered')
+                 AS delivered_count
+        FROM sales_order so
+        LEFT JOIN delivery d ON d.sales_order_id = so.sales_order_id AND d.active_flag
+        WHERE so.active_flag
+        GROUP BY so.company_id
+      ),
+      ret AS (
+        SELECT company_id,
+               SUM(return_value) AS return_value
+        FROM returns
+        WHERE active_flag
+        GROUP BY company_id
+      )
+      SELECT cm.company_name AS client_name,
+             o.sales_order_value,
+             o.delivered_count::numeric / NULLIF(o.delivery_count, 0) * 100
+               AS delivery_success_rate_pct,
+             r.return_value
+      FROM company_master cm
+      JOIN orders o ON o.company_id = cm.company_id
+      LEFT JOIN ret r ON r.company_id = cm.company_id
+      WHERE cm.status = 'active'
+        AND cm.company_type = 'client'
+        AND cm.active_flag
+      ORDER BY o.sales_order_value DESC, client_name;
+    original_sql: |
+      WITH orders AS (
+        SELECT so.company_id,
+               SUM(so.total_amount) AS sales_order_value,
+               COUNT(DISTINCT d.delivery_id) AS delivery_count,
+               COUNT(DISTINCT d.delivery_id) FILTER (WHERE d.delivery_result = 'delivered')
+                 AS delivered_count
+        FROM sales_order so
+        LEFT JOIN delivery d ON d.sales_order_id = so.sales_order_id AND d.active_flag
+        WHERE so.active_flag
+        GROUP BY so.company_id
+      ),
+      ret AS (
+        SELECT company_id,
+               SUM(return_value) AS return_value
+        FROM returns
+        WHERE active_flag
+        GROUP BY company_id
+      )
+      SELECT cm.company_name AS client_name,
+             o.sales_order_value,
+             o.delivered_count::numeric / NULLIF(o.delivery_count, 0) * 100
+               AS delivery_success_rate_pct,
+             r.return_value
+      FROM company_master cm
+      JOIN orders o ON o.company_id = cm.company_id
+      LEFT JOIN ret r ON r.company_id = cm.company_id
+      WHERE cm.active_flag
+      ORDER BY o.sales_order_value DESC, client_name;
+    correction_note: |
+      "Active client" now = company_master status = 'active' AND active_flag AND
+      company_type = 'client'; previously active_flag only, which also kept
+      onboarding/suspended clients and the operator row. Rows 95 -> 89.
+    key_columns: [client_name, sales_order_value, delivery_success_rate_pct, return_value]
+    expected_row_count_range: [89, 89]
+    notes: |
+      TC-235. Four tables. sales_order_value is SUMmed inside the CTE *before* the
+      delivery join could fan it out — the single most common wrong answer for
+      this question shape.
+
+  - id: "wms3pl-s4-009"
+    tier: S4
+    tenant: wms3pl
+    question: "Show inventory value, posted inventory transaction value, and posted stock adjustment value by product category."
+    original_question: "Show inventory value, inventory transaction value, and posted stock adjustment value by product category."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH sku_cat AS (
+        SELECT sm.sku_code,
+               pm.category
+        FROM sku_master sm
+        JOIN product_master pm ON pm.product_id = sm.product_id
+        WHERE pm.active_flag
+      ),
+      inv AS (
+        SELECT sc.category,
+               SUM(im.inventory_value) AS inventory_value
+        FROM inventory_master im
+        JOIN sku_cat sc ON sc.sku_code = im.sku_code
+        WHERE im.active_flag
+        GROUP BY sc.category
+      ),
+      txn AS (
+        SELECT sc.category,
+               SUM(it.transaction_value) AS transaction_value
+        FROM inventory_transaction it
+        JOIN sku_cat sc ON sc.sku_code = it.sku_code
+        WHERE it.transaction_status = 'posted'
+        GROUP BY sc.category
+      ),
+      adj AS (
+        SELECT sc.category,
+               SUM(sa.adjustment_value) AS adjustment_value
+        FROM stock_adjustment sa
+        JOIN sku_cat sc ON sc.sku_code = sa.sku_code
+        WHERE sa.active_flag
+          AND sa.adjustment_status = 'posted'
+        GROUP BY sc.category
+      )
+      SELECT i.category,
+             i.inventory_value,
+             t.transaction_value,
+             a.adjustment_value
+      FROM inv i
+      JOIN txn t ON t.category = i.category
+      JOIN adj a ON a.category = i.category
+      ORDER BY i.inventory_value DESC, i.category;
+    key_columns: [category, inventory_value, transaction_value, adjustment_value]
+    expected_row_count_range: [10, 10]
+    correction_note: |
+      Question reworded only (SQL unchanged, 10 rows): the gold sums only
+      transaction_status = 'posted' inventory transactions.
+    notes: |
+      TC-236. Four facts (product bridge + three measures) reduced to one row per
+      category. TWO-HOP via the sku_cat bridge CTE, which is also reused three
+      times — the alternative (one big join) both fans out and drops ~half the
+      rows on the workbook's direct sku_code join.
+
+  - id: "wms3pl-s4-010"
+    tier: S4
+    tenant: wms3pl
+    question: "Compare purchase order value, ASN shipment value, and GRN receipt value by warehouse."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH po_agg AS (
+        SELECT warehouse_id,
+               SUM(total_amount) AS purchase_order_value
+        FROM purchase_order
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      asn_agg AS (
+        SELECT warehouse_id,
+               SUM(shipment_value) AS asn_shipment_value
+        FROM asn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      grn_agg AS (
+        SELECT warehouse_id,
+               SUM(total_amount) AS grn_receipt_value
+        FROM grn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             p.purchase_order_value,
+             a.asn_shipment_value,
+             g.grn_receipt_value
+      FROM warehouse_master wm
+      JOIN po_agg p ON p.warehouse_id = wm.warehouse_id
+      JOIN asn_agg a ON a.warehouse_id = wm.warehouse_id
+      JOIN grn_agg g ON g.warehouse_id = wm.warehouse_id
+      WHERE wm.active_flag
+      ORDER BY p.purchase_order_value DESC;
+    key_columns: [warehouse_name, purchase_order_value, asn_shipment_value, grn_receipt_value]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-237. Three inbound facts on the same warehouse key — the textbook
+      three-way fan-out, so all three are pre-aggregated.
+
+  - id: "wms3pl-s4-011"
+    tier: S4
+    tenant: wms3pl
+    question: "Rank active warehouses by number of dispatched orders (highest first), and show each warehouse's average pick-to-dispatch cycle time."
+    original_question: "Rank active warehouses by order throughput and average pick-to-dispatch cycle time."
+    ground_truth_sql: |
+      SELECT wm.warehouse_name,
+             COUNT(DISTINCT so.sales_order_id) AS order_count,
+             AVG(pl.pick_duration_minutes) AS avg_pick_duration_minutes,
+             AVG(pk.packing_duration_minutes) AS avg_packing_duration_minutes,
+             AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - pl.pick_end_time)) / 3600)
+               AS avg_pick_to_dispatch_hours
+      FROM warehouse_master wm
+      JOIN sales_order so ON so.warehouse_id = wm.warehouse_id
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      WHERE wm.warehouse_status = 'active'
+        AND wm.active_flag
+        AND so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND s.dispatch_date_time IS NOT NULL
+        AND pl.pick_end_time IS NOT NULL
+      GROUP BY wm.warehouse_name
+      ORDER BY order_count DESC, wm.warehouse_name;
+    original_sql: |
+      SELECT wm.warehouse_name,
+             COUNT(DISTINCT so.sales_order_id) AS order_count,
+             AVG(pl.pick_duration_minutes) AS avg_pick_duration_minutes,
+             AVG(pk.packing_duration_minutes) AS avg_packing_duration_minutes,
+             AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - pl.pick_end_time)) / 3600)
+               AS avg_pick_to_dispatch_hours
+      FROM warehouse_master wm
+      JOIN sales_order so ON so.warehouse_id = wm.warehouse_id
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      WHERE wm.active_flag
+        AND so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND s.dispatch_date_time IS NOT NULL
+        AND pl.pick_end_time IS NOT NULL
+      GROUP BY wm.warehouse_name
+      ORDER BY order_count DESC, wm.warehouse_name;
+    correction_note: |
+      "Active warehouse" now = warehouse_status = 'active' AND active_flag;
+      previously active_flag only. Lucknow (maintenance) has no dispatched
+      orders so rows 7 -> 7. Question reworded: throughput = distinct orders
+      with a dispatched shipment, ranked by that count descending.
+    key_columns: [warehouse_name, order_count, avg_pick_to_dispatch_hours]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-238. Five tables. COUNT DISTINCT on the order id because the pick/pack
+      join fans out; the AVGs are unaffected by fan-out.
+
+  - id: "wms3pl-s4-012"
+    tier: S4
+    tenant: wms3pl
+    question: "Show available inventory quantity, return count and return value for every product category, ranked by highest return value and then lowest available inventory (no cutoff applied)."
+    original_question: "Which product categories combine low available inventory with high return value?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH sku_cat AS (
+        SELECT sm.sku_code,
+               pm.category
+        FROM sku_master sm
+        JOIN product_master pm ON pm.product_id = sm.product_id
+        WHERE pm.active_flag
+      ),
+      inv AS (
+        SELECT sc.category,
+               SUM(im.available_qty) AS available_qty
+        FROM inventory_master im
+        JOIN sku_cat sc ON sc.sku_code = im.sku_code
+        WHERE im.active_flag
+        GROUP BY sc.category
+      ),
+      ret AS (
+        SELECT sc.category,
+               COUNT(DISTINCT r.return_id) AS return_count,
+               SUM(r.return_value) AS return_value
+        FROM returns r
+        JOIN sku_cat sc ON sc.sku_code = r.sku_code
+        WHERE r.active_flag
+        GROUP BY sc.category
+      )
+      SELECT i.category,
+             i.available_qty,
+             r.return_count,
+             r.return_value
+      FROM inv i
+      JOIN ret r ON r.category = i.category
+      ORDER BY r.return_value DESC, i.available_qty
+      LIMIT 5000;
+    key_columns: [category, available_qty, return_count, return_value]
+    expected_row_count_range: [10, 10]
+    correction_note: |
+      Question reworded only (SQL unchanged, 10 rows): "low inventory / high
+      return value" had no threshold and the gold applies none; it returns all
+      10 categories ordered by return_value DESC, available_qty ASC.
+    notes: |
+      TC-242. JOIN-PATH DEVIATION: the workbook routes returns to products via
+      product_master.seller_sku = sales_order.seller_sku, but `returns` carries
+      sku_code directly, so the return side joins on sku_code through the same
+      TWO-HOP bridge. That is both correct and simpler than the seller_sku detour.
+
+  - id: "wms3pl-s4-013"
+    tier: S4
+    tenant: wms3pl
+    question: "Show gross order value, delivered shipment value, return value, and net fulfilled value (gross order value minus return value) by sales channel."
+    original_question: "Show gross order value, delivered shipment value, return value, and net fulfilled value by sales channel."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH orders AS (
+        SELECT sales_channel,
+               sales_order_id,
+               total_amount
+        FROM sales_order
+        WHERE active_flag
+      ),
+      ship AS (
+        SELECT o.sales_channel,
+               SUM(s.shipment_value) FILTER (WHERE d.delivery_result = 'delivered')
+                 AS delivered_shipment_value
+        FROM orders o
+        JOIN shipment s ON s.sales_order_id = o.sales_order_id AND s.active_flag
+        JOIN delivery d ON d.shipment_id = s.shipment_id AND d.active_flag
+        GROUP BY o.sales_channel
+      ),
+      ret AS (
+        SELECT o.sales_channel,
+               SUM(r.return_value) AS return_value
+        FROM orders o
+        JOIN delivery d ON d.sales_order_id = o.sales_order_id AND d.active_flag
+        JOIN returns r ON r.delivery_id = d.delivery_id AND r.active_flag
+        GROUP BY o.sales_channel
+      ),
+      gross AS (
+        SELECT sales_channel,
+               SUM(total_amount) AS sales_order_value
+        FROM orders
+        GROUP BY sales_channel
+      )
+      SELECT g.sales_channel,
+             g.sales_order_value,
+             sh.delivered_shipment_value,
+             r.return_value,
+             g.sales_order_value - COALESCE(r.return_value, 0) AS net_fulfilled_value
+      FROM gross g
+      LEFT JOIN ship sh ON sh.sales_channel = g.sales_channel
+      LEFT JOIN ret r ON r.sales_channel = g.sales_channel
+      ORDER BY net_fulfilled_value DESC, g.sales_channel;
+    key_columns: [sales_channel, sales_order_value, delivered_shipment_value, return_value, net_fulfilled_value]
+    expected_row_count_range: [6, 6]
+    correction_note: |
+      Question reworded only (SQL unchanged, 6 rows): net fulfilled value =
+      gross order value minus return value, as the gold computes it.
+    notes: |
+      TC-245. Four tables, three separately-grained measures. Gross order value
+      MUST be summed on the order set alone — computing it inside the
+      shipment/return join is the classic double-count on this question.
+
+  - id: "wms3pl-s4-014"
+    tier: S4
+    tenant: wms3pl
+    question: "Rank active warehouses by posted stock adjustment value as a percentage of inventory value, highest first."
+    original_question: "Which active warehouses have the highest posted stock adjustment value as a percentage of inventory value?"
+    ground_truth_sql: |
+      WITH inv AS (
+        SELECT warehouse_id,
+               SUM(inventory_value) AS inventory_value
+        FROM inventory_master
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      adj AS (
+        SELECT sa.warehouse_id,
+               SUM(sa.adjustment_value) AS adjustment_value,
+               SUM(it.transaction_value) AS transaction_value
+        FROM stock_adjustment sa
+        JOIN inventory_transaction it ON it.transaction_id = sa.inventory_transaction_id
+        WHERE sa.active_flag
+          AND sa.adjustment_status = 'posted'
+          AND it.transaction_status = 'posted'
+        GROUP BY sa.warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             i.inventory_value,
+             a.adjustment_value,
+             a.transaction_value,
+             a.adjustment_value / NULLIF(i.inventory_value, 0) * 100 AS adjustment_impact_pct
+      FROM warehouse_master wm
+      JOIN inv i ON i.warehouse_id = wm.warehouse_id
+      JOIN adj a ON a.warehouse_id = wm.warehouse_id
+      WHERE wm.warehouse_status = 'active'
+        AND wm.active_flag
+      ORDER BY adjustment_impact_pct DESC;
+    original_sql: |
+      WITH inv AS (
+        SELECT warehouse_id,
+               SUM(inventory_value) AS inventory_value
+        FROM inventory_master
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      adj AS (
+        SELECT sa.warehouse_id,
+               SUM(sa.adjustment_value) AS adjustment_value,
+               SUM(it.transaction_value) AS transaction_value
+        FROM stock_adjustment sa
+        JOIN inventory_transaction it ON it.transaction_id = sa.inventory_transaction_id
+        WHERE sa.active_flag
+          AND sa.adjustment_status = 'posted'
+          AND it.transaction_status = 'posted'
+        GROUP BY sa.warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             i.inventory_value,
+             a.adjustment_value,
+             a.transaction_value,
+             a.adjustment_value / NULLIF(i.inventory_value, 0) * 100 AS adjustment_impact_pct
+      FROM warehouse_master wm
+      JOIN inv i ON i.warehouse_id = wm.warehouse_id
+      JOIN adj a ON a.warehouse_id = wm.warehouse_id
+      WHERE wm.active_flag
+      ORDER BY adjustment_impact_pct DESC;
+    correction_note: |
+      "Active warehouse" now = warehouse_status = 'active' AND active_flag;
+      previously active_flag only. Lucknow (maintenance) was already dropped by
+      the joins, so rows 7 -> 7. Question reworded: gold ranks all active
+      warehouses (no top-N).
+    key_columns: [warehouse_name, inventory_value, adjustment_value, adjustment_impact_pct]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-246. Four tables. The shrinkage-impact KPI — matches the catalog's
+      adjustment_impact_pct metric and its join_hint verbatim.

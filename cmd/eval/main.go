@@ -38,6 +38,7 @@ type turn struct {
 	Question    string   `json:"question"`
 	ExpectedSQL string   `json:"expected_sql"` // empty = not scored (document questions)
 	KeyColumns  []string `json:"key_columns"`  // gold columns scored; empty = all
+	RowRange    []int    `json:"-"`            // yaml expected_row_count_range [min, max]; checked by -check
 }
 
 // yamlFile is the wms3pl/*.yaml query format (evidence, notes and row-count ranges are not used).
@@ -48,6 +49,7 @@ type yamlFile struct {
 		Question       string   `yaml:"question"`
 		GroundTruthSQL string   `yaml:"ground_truth_sql"`
 		KeyColumns     []string `yaml:"key_columns"`
+		RowRange       []int    `yaml:"expected_row_count_range"`
 	} `yaml:"queries"`
 }
 
@@ -63,7 +65,7 @@ func (c evalCase) turns() []turn {
 	if len(c.Turns) > 0 {
 		return c.Turns
 	}
-	return []turn{{c.Question, c.ExpectedSQL, nil}}
+	return []turn{{c.Question, c.ExpectedSQL, nil, nil}}
 }
 
 type result struct {
@@ -97,6 +99,8 @@ func main() {
 	questions := flag.String("q", "eval/questions.jsonl", "questions file glob (.jsonl or .yaml)")
 	label := flag.String("label", "run", "name of this run (output file prefix)")
 	only := flag.String("only", "", "run only the case with this id")
+	check := flag.Bool("check", false, "only validate expected SQL (runs, key columns, rows > 0 and in range); no agent")
+	rescore := flag.String("rescore", "", "re-score an earlier run's .jsonl against the current expected SQL; no agent")
 	flag.Parse()
 	ctx := context.Background()
 	log.SetFlags(0)
@@ -133,6 +137,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	bad := 0                        // -check: golds with 0 rows or outside expected_row_count_range
 	want := map[string]store.Rows{} // expected_sql → rows; every expected query must run (fail fast)
 	for _, c := range cases {
 		for _, t := range c.turns() {
@@ -145,7 +150,23 @@ func main() {
 			if _, err := keyIdx(want[t.ExpectedSQL], t.KeyColumns); err != nil {
 				log.Fatalf("%s: %v", c.ID, err)
 			}
+			if *check {
+				n := len(want[t.ExpectedSQL].Rows)
+				if err := checkRows(n, t.RowRange); err != nil {
+					bad++
+					fmt.Printf("%-24s rows=%d BAD %v\n", c.ID, n, err)
+				} else {
+					fmt.Printf("%-24s rows=%d ok\n", c.ID, n)
+				}
+			}
 		}
+	}
+	if *check {
+		fmt.Printf("\n%d cases, %d bad\n", len(cases), bad)
+		if bad > 0 {
+			os.Exit(1)
+		}
+		return
 	}
 
 	r, err := runner.New(runner.Config{AppName: "eval", Agent: assistant, SessionService: session.InMemoryService(), AutoCreateSession: true})
@@ -163,10 +184,24 @@ func main() {
 	defer out.Close()
 	enc := json.NewEncoder(out)
 
+	prior, err := loadResults(*rescore)
+	if err != nil {
+		log.Fatal(err)
+	}
 	var results []result
 	for _, c := range cases {
 		for i, t := range c.turns() {
-			res := runTurn(ctx, r, c.ID, t.Question)
+			var res result
+			if *rescore == "" {
+				res = runTurn(ctx, r, c.ID, t.Question)
+			} else if p, ok := prior[fmt.Sprintf("%s/%d", c.ID, i+1)]; ok {
+				// Same agent output, scored against the current expected SQL.
+				res = result{Question: p.Question, PromptTok: p.PromptTok, OutTok: p.OutTok, CachedTok: p.CachedTok,
+					ModelCalls: p.ModelCalls, Tools: p.Tools, SQLErrors: p.SQLErrors, SQL: p.SQL, SQLSource: p.SQLSource,
+					AgentError: p.AgentError, Secs: p.Secs, Answer: p.Answer}
+			} else {
+				continue
+			}
 			res.ID, res.Turn, res.Tags = c.ID, i+1, c.Tags
 			if t.ExpectedSQL != "" {
 				gold := want[t.ExpectedSQL]
@@ -476,7 +511,7 @@ func loadFile(path string) ([]evalCase, error) {
 		cases := make([]evalCase, len(y.Queries))
 		for i, q := range y.Queries {
 			cases[i] = evalCase{ID: q.ID, Tags: []string{q.Tier},
-				Turns: []turn{{q.Question, strings.TrimSpace(q.GroundTruthSQL), q.KeyColumns}}}
+				Turns: []turn{{q.Question, strings.TrimSpace(q.GroundTruthSQL), q.KeyColumns, q.RowRange}}}
 		}
 		return cases, nil
 	}
@@ -499,6 +534,29 @@ func loadFile(path string) ([]evalCase, error) {
 		cases = append(cases, c)
 	}
 	return cases, sc.Err()
+}
+
+// loadResults reads an earlier run's output keyed by "id/turn"; empty path = none.
+func loadResults(path string) (map[string]result, error) {
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	rs := map[string]result{}
+	for n, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var r result
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, n+1, err)
+		}
+		rs[fmt.Sprintf("%s/%d", r.ID, r.Turn)] = r
+	}
+	return rs, nil
 }
 
 func summarize(rs []result) {
@@ -575,6 +633,17 @@ func verdict(r result) string {
 		return "PASS"
 	}
 	return "FAIL"
+}
+
+// checkRows rejects an empty gold (any empty answer would match it) and one outside its [min, max] range.
+func checkRows(n int, rng []int) error {
+	switch {
+	case n == 0:
+		return errors.New("0 rows")
+	case len(rng) == 2 && (n < rng[0] || n > rng[1]):
+		return fmt.Errorf("outside expected_row_count_range %v", rng)
+	}
+	return nil
 }
 
 // addReason keeps an earlier reason (e.g. an agent error) ahead of the scoring reason.

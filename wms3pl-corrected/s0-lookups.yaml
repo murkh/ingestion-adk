@@ -1,0 +1,1170 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# wms3pl S0 (trivial) eval queries
+# ──────────────────────────────────────────────────────────────────────────────
+# Format: per eval/text-to-sql/queries.yaml §schema (id, tier, tenant, question,
+# ground_truth_sql, key_columns, expected_row_count_range, notes).
+#
+# Source: local-dev-docs/GYCO_NLP_to_SQL_Ground_Truth_Evaluation_200_Plus.xlsx
+# (the BA's 246-case NLP-to-SQL workbook). Each query keeps its workbook Test
+# Case ID in `notes` so the two artefacts stay traceable. `question` is the
+# workbook's NL scenario verbatim.
+#
+# Every ground_truth_sql below has been EXECUTED against the live
+# gyco_tenant_wms3pl DB (ingest run 31b63b65, 421,953 rows, quality_score 1.000)
+# and expected_row_count_range reflects the actual result.
+#
+# Tier convention for this tenant:
+#   S0 — single table, scalar COUNT or a plain row filter, no grouping
+#   S1 — single table, aggregation / grouping / ordering / derived arithmetic
+#   S2 — two-table join
+#   S3 — three-table join
+#   S4 — four-, five- and six-table joins
+#
+# ROW-CAP RULE: Stage-3 guardrails inject LIMIT 10000 into any top-level SELECT
+# without one (guardrails.DEFAULT_ROW_LIMIT), and the harness applies that to
+# gold SQL as well. A gold whose natural result exceeds 10,000 rows is therefore
+# unmatchable — express it as a COUNT, add an explicit LIMIT, or raise the grain.
+#
+# ZERO-ROW RULE: never leave a gold whose expected result is 0 rows.
+# `eval/compare.py` skips the key-column check when a result set is empty
+# (`_missing_key_columns` returns None for empty rows), so 0 == 0 on cardinality
+# plus two empty projections MATCHES — any query returning nothing scores a pass,
+# whatever tables or columns it read. Since returning nothing is a common failure
+# mode (over-restrictive joins), a 0-row gold is free credit for a broken query.
+# Express the exception hunt as a population total plus a filtered violation count
+# instead, e.g.
+#     SELECT COUNT(*) AS posted_transaction_count,
+#            COUNT(*) FILTER (WHERE after_qty < 0) AS negative_stock_count
+#     FROM inventory_transaction WHERE transaction_status = 'posted';
+# That keeps the same tables and predicate (so the tier is unchanged) but yields
+# one row whose population total a wrong table or filter cannot reproduce.
+# 17 golds were reshaped this way on 2026-08-06; audit with a gold-execution pass
+# and fail the corpus if any gold returns 0 rows.
+#
+# PINNED-DATE RULE: no gold uses CURRENT_DATE / NOW(). Relative-date golds drift
+# as the clock moves, silently invalidating expected_row_count_range. Anchor to
+# the corpus pin date instead: DATE '2026-08-06'. 11 golds were pinned on
+# 2026-08-06 (they had been CURRENT_DATE-relative).
+#
+# Boolean columns are real Postgres booleans (the ingest types Yes/No that way),
+# so filters read `active_flag` / `NOT active_flag`, never `= 'Yes'`.
+# Status values keep source Title Case ('Active', 'Completed', 'Posted').
+version: 1
+tenant: wms3pl
+tier: S0
+description: |
+  S0 — trivial lookups and scalar counts over one table. Establishes baseline
+  row counts and exercises the status/flag value literals before anything is
+  grouped or joined.
+
+queries:
+  - id: "wms3pl-s0-001"
+    tier: S0
+    tenant: wms3pl
+    question: "How many active warehouses are currently available for operations?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag;
+    key_columns: [warehouse_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-001. Both gates matter: all 8 warehouses have active_flag = true but one
+      is warehouse_status = 'maintenance', so the answer is 7, not 8.
+
+  - id: "wms3pl-s0-002"
+    tier: S0
+    tenant: wms3pl
+    question: "How many active clients are currently onboarded?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND company_type = 'client'
+        AND active_flag;
+    original_sql: |
+      SELECT COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND active_flag;
+    correction_note: |
+      company_master also holds the 3PL operator row (GYCO Supply Chain Services,
+      company_type = 'operator', status 'active'), which the original counted as a
+      client. Added company_type = 'client', as s1-012..017 do. Count 90 -> 89.
+    key_columns: [client_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-016. The workbook says client_status; the physical column is
+      company_master.status (see catalog note 2 — "client" == company).
+
+  - id: "wms3pl-s0-003"
+    tier: S0
+    tenant: wms3pl
+    question: "How many active products are available in the product catalog (product master)?"
+    original_question: "How many active product SKUs are available in the catalog?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag;
+    correction_note: |
+      Reworded: 'active product SKUs' was ambiguous between product_master (1,026 active of 1,200 products) and sku_master (1,883 active of 2,206 SKUs). Gold counts product_master; question now says so. SQL and count unchanged (1,026).
+    key_columns: [product_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-049. Counts PARENT products (product_master). The sellable-SKU universe
+      is sku_master and is a different number — see wms3pl-s0-004.
+
+  - id: "wms3pl-s0-004"
+    tier: S0
+    tenant: wms3pl
+    question: "How many sellable SKUs are in the SKU master?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT COUNT(*) AS sku_count
+      FROM sku_master
+      WHERE active_flag
+        AND sku_status = 'active';
+    original_sql: |
+      SELECT COUNT(*) AS sku_count
+      FROM sku_master
+      WHERE active_flag;
+    correction_note: |
+      Gold counted every sku_master row (2,206): active_flag is true on all of them, so it was a no-op and discontinued (163) and phase out (160) SKUs were counted as sellable. Only sku_status = 'active' SKUs ever appear in sales_order_line (1,671 distinct, all active), so sellable = sku_status 'active' AND active_flag. Count 2,206 -> 1,883.
+    key_columns: [sku_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      Baseline companion to TC-049 (not a workbook case). Pins the
+      product_master (1,200) vs sku_master (2,206) distinction that the
+      workbook's sku_code joins get wrong.
+
+  - id: "wms3pl-s0-005"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active inventory records have zero available quantity?"
+    original_question: "Which active inventory records are currently out of stock?"
+    ground_truth_sql: |
+      SELECT inventory_id,
+             sku_code,
+             available_qty
+      FROM inventory_master
+      WHERE available_qty = 0
+        AND active_flag
+      ORDER BY inventory_id;
+    correction_note: |
+      Reworded: gold uses available_qty = 0 (3,114 rows), which includes 243 fully-allocated rows that still have on-hand stock; on_hand_qty = 0 alone gives 2,871. 'Out of stock' was ambiguous between the two; question now states available quantity. SQL and count unchanged.
+    key_columns: [inventory_id, sku_code, available_qty]
+    expected_row_count_range: [3114, 3114]
+    notes: "TC-071. Zero available_qty is the out-of-stock definition."
+
+  - id: "wms3pl-s0-006"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active inventory records have available quantity below their reorder level?"
+    original_question: "Which active SKU inventory records are below their reorder level?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             warehouse_id,
+             available_qty,
+             reorder_level
+      FROM inventory_master
+      WHERE available_qty < reorder_level
+        AND active_flag
+      ORDER BY sku_code, warehouse_id;
+    correction_note: |
+      Reworded: 'active SKU inventory records' was ambiguous. active_flag is true on every inventory row, so gold (7,412 rows) applies no SKU-status filter; joining sku_master.sku_status = 'active' would give 7,311. Question now states what gold computes. SQL and count unchanged.
+    key_columns: [sku_code, warehouse_id, available_qty, reorder_level]
+    expected_row_count_range: [7412, 7412]
+    notes: "TC-072. Column-to-column comparison, not a literal threshold."
+
+  - id: "wms3pl-s0-007"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active inventory records have available quantity below safety stock?"
+    original_question: "Which active inventory records are below safety stock?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             warehouse_id,
+             available_qty,
+             safety_stock
+      FROM inventory_master
+      WHERE available_qty < safety_stock
+        AND active_flag
+      ORDER BY sku_code, warehouse_id;
+    correction_note: |
+      Reworded: gold compares available_qty to safety_stock (6,339 rows); on_hand_qty < safety_stock gives 6,314. Question now names the measure. SQL and count unchanged.
+    key_columns: [sku_code, warehouse_id, available_qty, safety_stock]
+    expected_row_count_range: [6339, 6339]
+    notes: "TC-073. Distinct from reorder_level (s0-006) — safety_stock is the lower buffer."
+
+  - id: "wms3pl-s0-008"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active inventory records exceed their maximum stock level?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             warehouse_id,
+             on_hand_qty,
+             maximum_stock_level
+      FROM inventory_master
+      WHERE on_hand_qty > maximum_stock_level
+        AND active_flag
+      ORDER BY sku_code, warehouse_id;
+    correction_note: |
+      scorer-false-fail: agent returned the same 241 rows with a different helper column set. key_columns trimmed to the columns the question asks for (dropped warehouse_id). SQL unchanged.
+    key_columns: [sku_code, on_hand_qty, maximum_stock_level]
+    expected_row_count_range: [241, 241]
+    notes: "TC-074. Over-stock exception; uses on_hand_qty, not available_qty."
+
+  - id: "wms3pl-s0-009"
+    tier: S0
+    tenant: wms3pl
+    question: "List all active serialized inventory records and their current inventory status."
+    ground_truth_sql: |
+      SELECT serial_number,
+             sku_code,
+             inventory_status
+      FROM inventory_master
+      WHERE serial_number IS NOT NULL
+        AND active_flag
+      ORDER BY serial_number;
+    key_columns: [serial_number, sku_code, inventory_status]
+    expected_row_count_range: [181, 181]
+    notes: "TC-090. Serial-controlled stock only — the IS NOT NULL gate is the filter."
+
+  - id: "wms3pl-s0-010"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active products are hazardous or flammable?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             hazardous_flag,
+             flammable_flag
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+        AND (hazardous_flag OR flammable_flag)
+      ORDER BY sku_code;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             hazardous_flag,
+             flammable_flag
+      FROM product_master
+      WHERE active_flag
+        AND (hazardous_flag OR flammable_flag)
+      ORDER BY sku_code;
+    correction_note: |
+      "active products" was filtered only by active_flag, which is true for all
+      1,200 product_master rows (a no-op). product_status = 'active' is the real
+      state (1,026 rows; the rest are inactive/discontinued/phase-out), as s0-003
+      already uses. Count 57 -> 44.
+    key_columns: [sku_code, product_name, hazardous_flag, flammable_flag]
+    expected_row_count_range: [44, 44]
+    notes: "TC-056. OR inside the flag pair, AND against active_flag — parenthesisation matters."
+
+  - id: "wms3pl-s0-011"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active products require fragile handling?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             fragile_flag
+      FROM product_master
+      WHERE fragile_flag
+        AND product_status = 'active'
+        AND active_flag
+      ORDER BY sku_code;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             fragile_flag
+      FROM product_master
+      WHERE fragile_flag
+        AND active_flag
+      ORDER BY sku_code;
+    correction_note: |
+      "active products" was filtered only by active_flag (true for all 1,200
+      product_master rows, a no-op). product_status = 'active' is the real state
+      (1,026 rows), as s0-003 uses. Count 215 -> 190.
+    key_columns: [sku_code, product_name, fragile_flag]
+    expected_row_count_range: [190, 190]
+    notes: "TC-057."
+
+  - id: "wms3pl-s0-012"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active products are both seasonal and fast moving?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             seasonal_product,
+             fast_moving_flag
+      FROM product_master
+      WHERE seasonal_product
+        AND fast_moving_flag
+        AND product_status = 'active'
+        AND active_flag
+      ORDER BY sku_code;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             seasonal_product,
+             fast_moving_flag
+      FROM product_master
+      WHERE seasonal_product
+        AND fast_moving_flag
+        AND active_flag
+      ORDER BY sku_code;
+    correction_note: |
+      "active products" was filtered only by active_flag (true for all 1,200
+      product_master rows, a no-op). product_status = 'active' is the real state
+      (1,026 rows), as s0-003 uses. Count 42 -> 36.
+      scorer-false-fail: agent returned the same 36 rows without the flag columns. key_columns trimmed to what the question asks for (dropped seasonal_product, fast_moving_flag). SQL unchanged.
+    key_columns: [sku_code, product_name]
+    expected_row_count_range: [36, 36]
+    notes: "TC-061. Both flags true — an AND, unlike TC-056's OR."
+
+  - id: "wms3pl-s0-013"
+    tier: S0
+    tenant: wms3pl
+    question: "How many active products require expiry tracking, and how many of those have a shelf life below 180 days?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS expiry_tracked_product_count,
+             COUNT(*) FILTER (WHERE shelf_life_days < 180) AS short_shelf_life_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+        AND expiry_tracking_required;
+    original_sql: |
+      SELECT COUNT(*) AS expiry_tracked_product_count,
+             COUNT(*) FILTER (WHERE shelf_life_days < 180) AS short_shelf_life_count
+      FROM product_master
+      WHERE active_flag
+        AND expiry_tracking_required;
+    correction_note: |
+      "active products" was filtered only by active_flag (true for all 1,200
+      product_master rows, a no-op). product_status = 'active' is the real state,
+      as s0-003 uses. Expiry-tracked count 300 -> 255; short_shelf_life_count
+      stays 0 (still one row, so the zero-row rule is not triggered).
+    key_columns: [expiry_tracked_product_count, short_shelf_life_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-055. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s0-014"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active products require a defined storage temperature?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             storage_condition,
+             temperature_requirement
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+        AND temperature_requirement IS NOT NULL
+      ORDER BY sku_code;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             storage_condition,
+             temperature_requirement
+      FROM product_master
+      WHERE active_flag
+        AND temperature_requirement IS NOT NULL
+      ORDER BY sku_code;
+    correction_note: |
+      "active products" was filtered only by active_flag (true for all 1,200
+      product_master rows, a no-op). product_status = 'active' is the real state
+      (1,026 rows), as s0-003 uses. Count 1,023 -> 877.
+      scorer-false-fail: agent returned the same 877 rows without storage_condition. key_columns trimmed (dropped storage_condition). SQL unchanged.
+    key_columns: [sku_code, product_name, temperature_requirement]
+    expected_row_count_range: [877, 877]
+    notes: "TC-070."
+
+  - id: "wms3pl-s0-015"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active warehouses support temperature-controlled storage?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             temperature_control_type,
+             storage_type
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+        AND temperature_control_type <> 'Ambient'
+      ORDER BY warehouse_name;
+    original_sql: |
+      SELECT warehouse_name,
+             temperature_control_type,
+             storage_type
+      FROM warehouse_master
+      WHERE active_flag
+        AND temperature_control_type IS NOT NULL
+      ORDER BY warehouse_name;
+    correction_note: |
+      temperature_control_type is never NULL (8/8 rows), so IS NOT NULL returned
+      every warehouse. 7 are plain 'Ambient' (no temperature control); only Pune
+      is 'Ambient + Cold Storage'. Also "active warehouses" now uses
+      warehouse_status = 'active' as s0-001 does (Lucknow is 'maintenance').
+      Count 8 -> 1.
+    key_columns: [warehouse_name, temperature_control_type, storage_type]
+    expected_row_count_range: [1, 1]
+    notes: "TC-009."
+
+  - id: "wms3pl-s0-016"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active warehouses support Amazon in their supported marketplaces?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             supported_marketplaces
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+        AND supported_marketplaces ILIKE '%Amazon%'
+      ORDER BY warehouse_name;
+    original_sql: |
+      SELECT warehouse_name,
+             supported_marketplaces
+      FROM warehouse_master
+      WHERE active_flag
+        AND supported_marketplaces ILIKE '%Amazon%'
+      ORDER BY warehouse_name;
+    correction_note: |
+      "active warehouses" only checked active_flag (true for all 8). Real state is
+      warehouse_status = 'active' (7 of 8; Lucknow is 'maintenance'), as s0-001
+      uses. Count 8 -> 7.
+    key_columns: [warehouse_name, supported_marketplaces]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-010. supported_marketplaces is a delimited text list, so membership is a
+      substring match. ILIKE keeps it case-insensitive.
+
+  - id: "wms3pl-s0-017"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active warehouses are enabled for returns processing?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             returns_processing_enabled
+      FROM warehouse_master
+      WHERE returns_processing_enabled
+        AND warehouse_status = 'active'
+        AND active_flag
+      ORDER BY warehouse_name;
+    original_sql: |
+      SELECT warehouse_name,
+             returns_processing_enabled
+      FROM warehouse_master
+      WHERE returns_processing_enabled
+        AND active_flag
+      ORDER BY warehouse_name;
+    correction_note: |
+      "active warehouses" only checked active_flag (true for all 8). Real state is
+      warehouse_status = 'active' (7 of 8; Lucknow is 'maintenance'), as s0-001
+      uses. Count 8 -> 7.
+    key_columns: [warehouse_name, returns_processing_enabled]
+    expected_row_count_range: [7, 7]
+    notes: "TC-011."
+
+  - id: "wms3pl-s0-018"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active warehouses support cross-docking operations?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             cross_docking_enabled
+      FROM warehouse_master
+      WHERE cross_docking_enabled
+        AND warehouse_status = 'active'
+        AND active_flag
+      ORDER BY warehouse_name;
+    original_sql: |
+      SELECT warehouse_name,
+             cross_docking_enabled
+      FROM warehouse_master
+      WHERE cross_docking_enabled
+        AND active_flag
+      ORDER BY warehouse_name;
+    correction_note: |
+      'active warehouses' only checked active_flag (true for all 8). Added warehouse_status = 'active' as s0-001 uses (Lucknow is 'maintenance'). Count 5 -> 5 (Lucknow does not have cross-docking enabled), so the answer is unchanged but the filter is now correct.
+    key_columns: [warehouse_name, cross_docking_enabled]
+    expected_row_count_range: [5, 5]
+    notes: "TC-012."
+
+  - id: "wms3pl-s0-019"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active clients sell through both Amazon and Flipkart?"
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             supported_marketplaces
+      FROM company_master
+      WHERE status = 'active'
+        AND active_flag
+        AND supported_marketplaces ILIKE '%Amazon%'
+        AND supported_marketplaces ILIKE '%Flipkart%'
+      ORDER BY company_name;
+    original_sql: |
+      SELECT company_name AS client_name,
+             supported_marketplaces
+      FROM company_master
+      WHERE active_flag
+        AND supported_marketplaces ILIKE '%Amazon%'
+        AND supported_marketplaces ILIKE '%Flipkart%'
+      ORDER BY company_name;
+    correction_note: |
+      "active clients" only checked active_flag (98 rows). Real state is
+      company_master.status = 'active' (90 rows; 8 live rows are non-active), as
+      s0-002 uses. Count 83 -> 76.
+    key_columns: [client_name, supported_marketplaces]
+    expected_row_count_range: [76, 76]
+    notes: |
+      TC-022. "Both" = two ANDed substring matches on the delimited list, not one
+      IN or a single LIKE.
+
+  - id: "wms3pl-s0-020"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active sales orders that are still in flight, i.e. not yet delivered, closed or cancelled."
+    original_question: "Show active sales orders that are open, pending, or partially fulfilled."
+    ground_truth_sql: |
+      SELECT sales_order_no,
+             sales_order_status
+      FROM sales_order
+      WHERE active_flag
+        AND sales_order_status NOT IN ('closed', 'cancelled', 'delivered')
+      ORDER BY sales_order_no;
+    correction_note: |
+      Reworded: 'open, pending, or partially fulfilled' matches no real status; gold is NOT IN (closed, cancelled, delivered). SQL and count unchanged (1,802).
+    key_columns: [sales_order_no, sales_order_status]
+    expected_row_count_range: [1802, 1802]
+    notes: |
+      TC-152. VALUE-LITERAL DEVIATION: the workbook filters
+      IN ('Open','Pending','Partially Fulfilled'); none of those exist. Real
+      sales_order_status values are Created | Allocated | Picked | Packed |
+      Shipped | Delivered | Closed | Cancelled, so "open / pending / partially
+      fulfilled" is expressed as the in-flight complement
+      NOT IN ('Closed','Cancelled','Delivered').
+
+  - id: "wms3pl-s0-021"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active GRNs that are still in progress (draft, receiving or quality check)."
+    original_question: "Show active GRNs that are pending or in progress."
+    ground_truth_sql: |
+      SELECT grn_number,
+             grn_status
+      FROM grn
+      WHERE active_flag
+        AND grn_status IN ('draft', 'receiving', 'quality check')
+      ORDER BY grn_number;
+    correction_note: |
+      Reworded: 'pending or in progress' named no real statuses; gold is IN (draft, receiving, quality check). SQL and count unchanged (445).
+    key_columns: [grn_number, grn_status]
+    expected_row_count_range: [445, 445]
+    notes: |
+      TC-135. VALUE-LITERAL DEVIATION: workbook says IN ('Pending','In Progress').
+      Real grn_status values are Draft | Receiving | Quality Check | Posted |
+      Closed | Cancelled — the three pre-Posted stages are the in-progress set.
+
+  - id: "wms3pl-s0-022"
+    tier: S0
+    tenant: wms3pl
+    question: "Show all active purchase orders that are not yet completed, closed or cancelled."
+    original_question: "Show all active purchase orders that are still open or pending."
+    ground_truth_sql: |
+      SELECT purchase_order_no,
+             purchase_order_status
+      FROM purchase_order
+      WHERE active_flag
+        AND purchase_order_status NOT IN ('closed', 'cancelled', 'completed')
+      ORDER BY purchase_order_no;
+    correction_note: |
+      Reworded: 'open or pending' matches no real status; gold is NOT IN (closed, cancelled, completed), in practice partially received. SQL and count unchanged (207).
+    key_columns: [purchase_order_no, purchase_order_status]
+    expected_row_count_range: [207, 207]
+    notes: |
+      TC-119. VALUE-LITERAL DEVIATION: workbook says IN ('Open','Pending'). Real
+      purchase_order_status values are Partially Received | Completed | Closed |
+      Cancelled, so "still open or pending" is the non-terminal complement
+      (in practice 'Partially Received').
+
+  - id: "wms3pl-s0-023"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active shipments that have been created but not yet dispatched."
+    original_question: "Show active shipments that are created, ready, or pending dispatch."
+    ground_truth_sql: |
+      SELECT shipment_no,
+             shipment_status
+      FROM shipment
+      WHERE active_flag
+        AND shipment_status = 'created'
+      ORDER BY shipment_no;
+    correction_note: |
+      Reworded: 'created, ready, or pending dispatch' - only 'created' exists; gold is shipment_status = 'created'. SQL and count unchanged (27).
+    key_columns: [shipment_no, shipment_status]
+    expected_row_count_range: [27, 27]
+    notes: |
+      TC-180. Pre-dispatch backlog. VALUE-LITERAL DEVIATION: workbook says
+      IN ('Created','Ready','Pending Dispatch'); real shipment_status values are
+      Created | Dispatched | In Transit | Delivered | Closed | Cancelled, so
+      'Created' alone is the pre-dispatch state.
+
+  - id: "wms3pl-s0-024"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active deliveries that did not complete successfully, i.e. failed or returned."
+    original_question: "Show active deliveries that are in transit, out for delivery, or attempted."
+    ground_truth_sql: |
+      SELECT delivery_no,
+             delivery_status
+      FROM delivery
+      WHERE active_flag
+        AND delivery_status NOT IN ('delivered', 'closed')
+      ORDER BY delivery_no;
+    correction_note: |
+      Reworded: question named in transit / out for delivery / attempted, which do not exist (delivery_status is delivered/closed/returned/failed). Gold NOT IN (delivered, closed) returns the failed (1,163) + returned (592) rows. SQL and count unchanged (1,755).
+    key_columns: [delivery_no, delivery_status]
+    expected_row_count_range: [1755, 1755]
+    notes: |
+      TC-190. VALUE-LITERAL DEVIATION: workbook says IN ('In Transit','Out for
+      Delivery','Delivery Attempted'). Real delivery_status values are
+      Delivered | Failed | Returned | Closed, so "still moving / attempted" is
+      the unsettled complement NOT IN ('Delivered','Closed').
+
+  - id: "wms3pl-s0-025"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active returns that have not yet been closed or rejected."
+    original_question: "Show active returns that are still in progress."
+    ground_truth_sql: |
+      SELECT return_no,
+             return_status
+      FROM returns
+      WHERE active_flag
+        AND return_status NOT IN ('closed', 'rejected')
+      ORDER BY return_no;
+    correction_note: |
+      Reworded: 'still in progress' did not state the terminal states; gold is NOT IN (closed, rejected). SQL and count unchanged (2,911).
+    key_columns: [return_no, return_status]
+    expected_row_count_range: [2911, 2911]
+    notes: |
+      TC-201. Everything short of a settled return. VALUE-LITERAL DEVIATION:
+      workbook says IN ('Requested','Approved','In Transit','Received'); real
+      return_status values are Requested | Pickup Scheduled | Picked Up |
+      Inspection | Received | Refund/Replacement | Rejected | Closed.
+
+  - id: "wms3pl-s0-026"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active pick lists that are created, assigned, or in progress."
+    original_question: "Show active pick lists that are created, pending, or in progress."
+    ground_truth_sql: |
+      SELECT pick_list_no,
+             pick_list_status
+      FROM pick_list
+      WHERE active_flag
+        AND pick_list_status IN ('created', 'assigned', 'in progress')
+      ORDER BY pick_list_no;
+    correction_note: |
+      Reworded: 'pending' is not a pick_list_status; gold is IN (created, assigned, in progress). SQL and count unchanged (176).
+    key_columns: [pick_list_no, pick_list_status]
+    expected_row_count_range: [176, 176]
+    notes: |
+      TC-162. VALUE-LITERAL DEVIATION: workbook's 'Pending' does not exist; the
+      real open pick states are Created | Assigned | In Progress (terminal:
+      Completed).
+
+  - id: "wms3pl-s0-027"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active packing records that are created or in progress."
+    original_question: "Show active packing records that are pending or in progress."
+    ground_truth_sql: |
+      SELECT packing_no,
+             packing_status
+      FROM packing
+      WHERE active_flag
+        AND packing_status IN ('created', 'in progress')
+      ORDER BY packing_no;
+    correction_note: |
+      Reworded: 'pending' is not a packing_status; gold is IN (created, in progress). SQL and count unchanged (73).
+    key_columns: [packing_no, packing_status]
+    expected_row_count_range: [73, 73]
+    notes: |
+      TC-171. VALUE-LITERAL DEVIATION: workbook's 'Pending' does not exist; real
+      packing_status values are Created | In Progress | Completed | Cancelled.
+
+  - id: "wms3pl-s0-028"
+    tier: S0
+    tenant: wms3pl
+    question: "Show active stock adjustments that are in draft or pending approval."
+    ground_truth_sql: |
+      SELECT adjustment_no,
+             adjustment_status
+      FROM stock_adjustment
+      WHERE active_flag
+        AND adjustment_status IN ('draft', 'pending approval')
+      ORDER BY adjustment_no;
+    key_columns: [adjustment_no, adjustment_status]
+    expected_row_count_range: [213, 213]
+    notes: "TC-217."
+
+  - id: "wms3pl-s0-029"
+    tier: S0
+    tenant: wms3pl
+    question: "How many inventory transactions have no approver recorded?"
+    original_question: "How many inventory transactions are pending approval?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS transaction_count
+      FROM inventory_transaction
+      WHERE approved_by IS NULL;
+    correction_note: |
+      Reworded: 'pending approval' is not a transaction_status (all 93,093 rows are 'posted'); gold counts approved_by IS NULL (86,108). Question now says that. SQL and count unchanged.
+    key_columns: [transaction_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-105. Two deviations. (1) VALUE-LITERAL: the workbook ANDs
+      transaction_status = 'pending approval', but transaction_status is uniformly
+      'Posted' in this dataset (1 distinct value), so that predicate would zero
+      the result — the unset-approver check alone carries the question.
+      (2) SHAPE: answered as a COUNT rather than a listing because 86,108 of
+      93,093 ledger rows have no approver, and Stage-3 guardrails inject
+      LIMIT 10000 into any LIMIT-less SELECT (guardrails.DEFAULT_ROW_LIMIT) — a
+      listing gold would be truncated to exactly 10,000 rows and could never
+      exec-match. Approval is the exception, not the rule, in this dataset.
+      inventory_transaction is also the only table with no active_flag column.
+
+  - id: "wms3pl-s0-030"
+    tier: S0
+    tenant: wms3pl
+    question: "How many posted inventory transactions are there, and how many resulted in negative stock?"
+    original_question: "How many completed inventory transactions are there, and how many resulted in negative stock?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS posted_transaction_count,
+             COUNT(*) FILTER (WHERE after_qty < 0) AS negative_stock_count
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted';
+    correction_note: |
+      Reworded: 'completed' is not a status; gold filters transaction_status = 'posted'. SQL and count unchanged.
+    key_columns: [posted_transaction_count, negative_stock_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-114. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s0-031"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active pick lists were short-picked and what were the exception reasons?"
+    ground_truth_sql: |
+      SELECT pick_list_no,
+             short_pick_flag,
+             remaining_qty,
+             exception_reason
+      FROM pick_list
+      WHERE short_pick_flag
+        AND active_flag
+      ORDER BY pick_list_no;
+    correction_note: |
+      scorer-false-fail: agent returned the same 3,291 rows with different helper columns. key_columns trimmed to what the question asks for (pick list and exception reason; dropped short_pick_flag, remaining_qty). SQL unchanged.
+    key_columns: [pick_list_no, exception_reason]
+    expected_row_count_range: [3291, 3291]
+    notes: "TC-166."
+
+  - id: "wms3pl-s0-032"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active packing records are awaiting quality checks?"
+    ground_truth_sql: |
+      SELECT packing_no,
+             quality_check_done,
+             quality_status
+      FROM packing
+      WHERE active_flag
+        AND NOT quality_check_done
+      ORDER BY packing_no;
+    key_columns: [packing_no, quality_check_done, quality_status]
+    expected_row_count_range: [3525, 3525]
+    notes: "TC-174. `NOT quality_check_done` is the boolean form of `= false`."
+
+  - id: "wms3pl-s0-033"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active ASNs require quality checks, ordered by receiving priority (high first)?"
+    original_question: "Which active ASNs require quality checks, ordered by receiving priority?"
+    ground_truth_sql: |
+      SELECT asn_number,
+             quality_check_required,
+             receiving_priority
+      FROM asn
+      WHERE active_flag
+        AND quality_check_required
+      ORDER BY CASE receiving_priority
+                 WHEN 'high' THEN 1
+                 WHEN 'medium' THEN 2
+                 ELSE 3
+               END,
+               asn_number;
+    original_sql: |
+      SELECT asn_number,
+             quality_check_required,
+             receiving_priority
+      FROM asn
+      WHERE active_flag
+        AND quality_check_required
+      ORDER BY receiving_priority, asn_number;
+    correction_note: |
+      receiving_priority is text (high/medium/low); ORDER BY the column sorted alphabetically (high, low, medium). Replaced with explicit CASE ranking high -> medium -> low; question now says high first. Rows unchanged: 1,534 -> 1,534 (382 high, 778 medium, 374 low).
+    key_columns: [asn_number, quality_check_required, receiving_priority]
+    expected_row_count_range: [1534, 1534]
+    notes: "TC-130."
+
+  - id: "wms3pl-s0-034"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active returns require inspection and still have the inspection pending?"
+    original_question: "Which active returns require inspection but are not completed?"
+    ground_truth_sql: |
+      SELECT return_no,
+             inspection_required,
+             inspection_status
+      FROM returns
+      WHERE active_flag
+        AND inspection_required
+        AND inspection_status = 'pending'
+      ORDER BY return_no;
+    correction_note: |
+      Reworded: 'not completed' mapped to inspection_status = 'pending' (values passed/failed/pending). SQL and count unchanged (574).
+    key_columns: [return_no, inspection_required, inspection_status]
+    expected_row_count_range: [574, 574]
+    notes: |
+      TC-206. VALUE-LITERAL DEVIATION: inspection_status values are Passed |
+      Failed | Pending; the workbook's "not completed" is 'Pending'.
+
+  - id: "wms3pl-s0-035"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active returns require a refund that has not yet been processed?"
+    original_question: "Which active returns require a refund that is not completed?"
+    ground_truth_sql: |
+      SELECT return_no,
+             refund_required,
+             refund_status
+      FROM returns
+      WHERE active_flag
+        AND refund_required
+        AND refund_status <> 'processed'
+      ORDER BY return_no;
+    correction_note: |
+      Reworded: 'not completed' mapped to refund_status <> 'processed' (pending/initiated/failed). SQL and count unchanged (1,510).
+    key_columns: [return_no, refund_required, refund_status]
+    expected_row_count_range: [1510, 1510]
+    notes: |
+      TC-208. VALUE-LITERAL DEVIATION: refund_status values are Pending |
+      Initiated | Processed | Failed — 'Processed' is the terminal success state
+      the workbook calls 'Completed'.
+
+  - id: "wms3pl-s0-036"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active deliveries require POD but have not received it?"
+    ground_truth_sql: |
+      SELECT delivery_no,
+             pod_required,
+             pod_received
+      FROM delivery
+      WHERE active_flag
+        AND pod_required
+        AND NOT pod_received
+      ORDER BY delivery_no;
+    key_columns: [delivery_no, pod_required, pod_received]
+    expected_row_count_range: [1410, 1410]
+    notes: "TC-194. Proof-of-delivery compliance gap."
+
+  - id: "wms3pl-s0-037"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active stock adjustments require approval but have not been approved?"
+    ground_truth_sql: |
+      SELECT adjustment_no,
+             approval_required,
+             approved_by
+      FROM stock_adjustment
+      WHERE active_flag
+        AND approval_required
+        AND approved_by IS NULL
+      ORDER BY adjustment_no;
+    key_columns: [adjustment_no, approval_required, approved_by]
+    expected_row_count_range: [2, 2]
+    notes: "TC-221."
+
+  - id: "wms3pl-s0-038"
+    tier: S0
+    tenant: wms3pl
+    question: "Which posted active stock adjustments have not been posted to the general ledger?"
+    ground_truth_sql: |
+      SELECT adjustment_no,
+             gl_posted,
+             adjustment_status
+      FROM stock_adjustment
+      WHERE active_flag
+        AND adjustment_status = 'posted'
+        AND NOT gl_posted
+      ORDER BY adjustment_no;
+    key_columns: [adjustment_no, gl_posted, adjustment_status]
+    expected_row_count_range: [1346, 1346]
+    notes: "TC-224. Finance reconciliation gap — posted to stock but not to the GL."
+
+  - id: "wms3pl-s0-039"
+    tier: S0
+    tenant: wms3pl
+    question: "How many active GRNs have been posted, and how many of those have not updated inventory?"
+    original_question: "How many completed active GRNs are there, and how many have not updated inventory?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS posted_grn_count,
+             COUNT(*) FILTER (WHERE NOT inventory_updated) AS inventory_not_updated_count
+      FROM grn
+      WHERE active_flag
+        AND grn_status = 'posted';
+    correction_note: |
+      Reworded: 'completed' GRNs mapped to grn_status = 'posted' (1,252); closed GRNs are not counted. SQL and count unchanged.
+    key_columns: [posted_grn_count, inventory_not_updated_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-140. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s0-040"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active GRNs have accepted quantity lower than total received quantity?"
+    ground_truth_sql: |
+      SELECT grn_number,
+             total_received_qty,
+             accepted_qty
+      FROM grn
+      WHERE active_flag
+        AND accepted_qty < total_received_qty
+      ORDER BY grn_number;
+    key_columns: [grn_number, total_received_qty, accepted_qty]
+    expected_row_count_range: [394, 394]
+    notes: "TC-138. Any QC loss (reject/damage/short) shows up as this inequality."
+
+  - id: "wms3pl-s0-041"
+    tier: S0
+    tenant: wms3pl
+    question: "Which dispatched active shipments are missing an inventory transaction reference?"
+    ground_truth_sql: |
+      SELECT shipment_no,
+             inventory_transaction_id
+      FROM shipment
+      WHERE active_flag
+        AND shipment_status = 'dispatched'
+        AND inventory_transaction_id IS NULL
+      ORDER BY shipment_no;
+    key_columns: [shipment_no, inventory_transaction_id]
+    expected_row_count_range: [1, 1]
+    notes: "TC-185. Outbound posting gap — dispatched without a stock movement."
+
+  - id: "wms3pl-s0-042"
+    tier: S0
+    tenant: wms3pl
+    question: "How many active returns passed inspection and are marked for restock, and how many of those have not updated stock?"
+    original_question: "How many inspected active returns are marked for restock, and how many of those have not updated stock?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS restock_return_count,
+             COUNT(*) FILTER (WHERE NOT stock_updated) AS stock_not_updated_count
+      FROM returns
+      WHERE active_flag
+        AND inspection_status = 'passed'
+        AND disposition = 'restock';
+    correction_note: |
+      Reworded: 'inspected' mapped to inspection_status = 'passed'. SQL and count unchanged.
+    key_columns: [restock_return_count, stock_not_updated_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-207. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s0-043"
+    tier: S0
+    tenant: wms3pl
+    question: "Which completed active packing records are not ready for dispatch because the shipping label or AWB is missing?"
+    ground_truth_sql: |
+      SELECT packing_no,
+             shipping_label_generated,
+             awb_number
+      FROM packing
+      WHERE active_flag
+        AND packing_status = 'completed'
+        AND (NOT shipping_label_generated OR awb_number IS NULL)
+      ORDER BY packing_no;
+    key_columns: [packing_no, shipping_label_generated, awb_number]
+    expected_row_count_range: [62, 62]
+    notes: "TC-175. OR between the two blockers, ANDed with the completed status."
+
+  - id: "wms3pl-s0-044"
+    tier: S0
+    tenant: wms3pl
+    question: "List active high-priority sales orders that have not yet shipped (created, allocated, picked or packed)."
+    original_question: "List active high-priority sales orders awaiting fulfillment."
+    ground_truth_sql: |
+      SELECT sales_order_no,
+             fulfillment_priority,
+             priority
+      FROM sales_order
+      WHERE active_flag
+        AND (fulfillment_priority = 'high' OR priority = 'high')
+        AND sales_order_status IN ('created', 'allocated', 'picked', 'packed')
+      ORDER BY sales_order_no;
+    original_sql: |
+      SELECT sales_order_no,
+             fulfillment_priority,
+             priority
+      FROM sales_order
+      WHERE active_flag
+        AND (fulfillment_priority = 'high' OR priority = 'high')
+      ORDER BY sales_order_no;
+    correction_note: |
+      Question says "awaiting fulfillment" but gold had no status filter, so it
+      returned all high-priority orders including closed (5,075) and delivered
+      (4,355). Awaiting fulfillment = not yet shipped: created/allocated/picked/
+      packed. Count 9,910 -> 360. (fulfillment_priority and priority are identical
+      on every row.)
+      Reworded: 'awaiting fulfillment' now names the statuses gold uses. SQL and count unchanged (360).
+    key_columns: [sales_order_no, fulfillment_priority, priority]
+    expected_row_count_range: [360, 360]
+    notes: |
+      TC-161. Two separate priority columns exist on sales_order and the workbook
+      wants either flagging High.
+
+  - id: "wms3pl-s0-045"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active client-warehouse mappings use dedicated storage?"
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             warehouse_name,
+             dedicated_storage
+      FROM company_warehouse_config
+      WHERE dedicated_storage
+        AND mapping_status = 'active'
+        AND active_flag
+      ORDER BY company_name, warehouse_name;
+    key_columns: [client_name, warehouse_name, dedicated_storage]
+    expected_row_count_range: [19, 19]
+    notes: |
+      TC-039. company_warehouse_config carries denormalised company_name and
+      warehouse_name, so this needs no join.
+
+  - id: "wms3pl-s0-046"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active client-warehouse mappings are enabled for returns?"
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             warehouse_name,
+             returns_enabled
+      FROM company_warehouse_config
+      WHERE returns_enabled
+        AND mapping_status = 'active'
+        AND active_flag
+      ORDER BY company_name, warehouse_name;
+    key_columns: [client_name, warehouse_name, returns_enabled]
+    expected_row_count_range: [146, 146]
+    notes: |
+      TC-040. Also serves as the re-pointed answer to TC-029 ("clients with
+      reverse logistics enabled") — company_master has no
+      reverse_logistics_enabled column, and returns_enabled on the mapping is the
+      nearest real equivalent.
+
+  - id: "wms3pl-s0-047"
+    tier: S0
+    tenant: wms3pl
+    question: "Which active mappings support kitting, quality checks, and labeling together?"
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             warehouse_name,
+             kitting_enabled,
+             quality_check_enabled,
+             labeling_enabled
+      FROM company_warehouse_config
+      WHERE kitting_enabled
+        AND quality_check_enabled
+        AND labeling_enabled
+        AND mapping_status = 'active'
+        AND active_flag
+      ORDER BY company_name, warehouse_name;
+    key_columns: [client_name, warehouse_name, kitting_enabled, quality_check_enabled, labeling_enabled]
+    expected_row_count_range: [39, 39]
+    notes: "TC-041. All three capabilities on the same mapping."
+
+  - id: "wms3pl-s0-048"
+    tier: S0
+    tenant: wms3pl
+    question: "Show the primary active warehouse mapping for each client."
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             warehouse_name,
+             warehouse_role,
+             priority
+      FROM company_warehouse_config
+      WHERE mapping_type = 'primary'
+        AND mapping_status = 'active'
+        AND active_flag
+      ORDER BY company_name;
+    original_sql: |
+      SELECT company_name AS client_name,
+             warehouse_role,
+             priority
+      FROM company_warehouse_config
+      WHERE mapping_type = 'primary'
+        AND mapping_status = 'active'
+      ORDER BY company_name;
+    correction_note: |
+      "Show the primary warehouse mapping for each client" returned no warehouse:
+      only client, warehouse_role and priority, so the mapping could not be
+      identified. Added warehouse_name (and active_flag for consistency with
+      siblings; no row-count effect: 95 primary+active rows, all active_flag, 95
+      distinct clients). Count stays 95.
+    key_columns: [client_name, warehouse_name, warehouse_role, priority]
+    expected_row_count_range: [95, 95]
+    notes: |
+      TC-038. Two deviations. (1) No join needed — every column the workbook
+      asks for is already denormalised on company_warehouse_config. (2)
+      VALUE-LITERAL: "primary" lives on mapping_type (Primary | Secondary), not
+      on warehouse_role, whose real values are Both | Fulfillment | Returns.

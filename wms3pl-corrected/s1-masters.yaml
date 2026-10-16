@@ -1,0 +1,1082 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# wms3pl S1 (single-table aggregation) — master data: warehouse, client,
+# client-warehouse mapping, product
+# ──────────────────────────────────────────────────────────────────────────────
+# See s0-lookups.yaml for the corpus conventions, the tier definitions and the
+# VALUE-LITERAL / column-mapping deviation policy. Every gold below has been
+# executed against live gyco_tenant_wms3pl.
+version: 1
+tenant: wms3pl
+tier: S1
+description: |
+  S1 (masters) — GROUP BY / SUM / AVG / ORDER-BY-LIMIT and derived arithmetic
+  over one master table. Covers workbook cases TC-002..TC-015 (warehouse),
+  TC-017..TC-030 (client), TC-036/037/044/045/047 (mapping) and
+  TC-050..TC-069 (product).
+
+queries:
+  # ─── Warehouse master ───────────────────────────────────────────────────
+  - id: "wms3pl-s1-001"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active warehouse has the highest storage capacity in units?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             storage_capacity_units
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      ORDER BY storage_capacity_units DESC
+      LIMIT 1;
+    original_sql: |
+      SELECT warehouse_name,
+             storage_capacity_units
+      FROM warehouse_master
+      WHERE active_flag
+      ORDER BY storage_capacity_units DESC
+      LIMIT 1;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      1 -> 1.
+    key_columns: [warehouse_name, storage_capacity_units]
+    expected_row_count_range: [1, 1]
+    notes: "TC-002. Superlative -> ORDER BY DESC LIMIT 1."
+
+  - id: "wms3pl-s1-002"
+    tier: S1
+    tenant: wms3pl
+    question: "List the top five active warehouses by daily order processing capacity."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             daily_order_processing_capacity
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      ORDER BY daily_order_processing_capacity DESC
+      LIMIT 5;
+    original_sql: |
+      SELECT warehouse_name,
+             daily_order_processing_capacity
+      FROM warehouse_master
+      WHERE active_flag
+      ORDER BY daily_order_processing_capacity DESC
+      LIMIT 5;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      5 -> 5.
+    key_columns: [warehouse_name, daily_order_processing_capacity]
+    expected_row_count_range: [5, 5]
+    notes: "TC-003. Explicit top-N."
+
+  - id: "wms3pl-s1-003"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active warehouses operate in each warehouse region?"
+    ground_truth_sql: |
+      SELECT warehouse_region,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      GROUP BY warehouse_region
+      ORDER BY warehouse_count DESC, warehouse_region;
+    original_sql: |
+      SELECT warehouse_region,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE active_flag
+      GROUP BY warehouse_region
+      ORDER BY warehouse_count DESC, warehouse_region;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      4 -> 4.
+    key_columns: [warehouse_region, warehouse_count]
+    expected_row_count_range: [4, 4]
+    notes: "TC-004. Four regions in the data: East | North | South | West."
+
+  - id: "wms3pl-s1-004"
+    tier: S1
+    tenant: wms3pl
+    question: "Show the distribution of active warehouses by warehouse type."
+    ground_truth_sql: |
+      SELECT warehouse_type,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      GROUP BY warehouse_type
+      ORDER BY warehouse_count DESC, warehouse_type;
+    original_sql: |
+      SELECT warehouse_type,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE active_flag
+      GROUP BY warehouse_type
+      ORDER BY warehouse_count DESC, warehouse_type;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      2 -> 1.
+    key_columns: [warehouse_type, warehouse_count]
+    expected_row_count_range: [1, 1]
+    notes: "TC-005. Two types: Fulfillment Center | Regional Warehouse."
+
+  - id: "wms3pl-s1-005"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the total storage capacity for each warehouse category?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_category,
+             SUM(storage_capacity_units) AS storage_capacity_units
+      FROM warehouse_master
+      WHERE active_flag
+      GROUP BY warehouse_category
+      ORDER BY storage_capacity_units DESC;
+    key_columns: [warehouse_category, storage_capacity_units]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-006. warehouse_category has a single value ('Multi-Tenant') in this
+      dataset, so the grouping collapses to one row — the correct answer, but a
+      weak discriminator.
+
+  - id: "wms3pl-s1-006"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active warehouse has the highest storage capacity per active client?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             storage_capacity_units,
+             active_clients,
+             storage_capacity_units::numeric / NULLIF(active_clients, 0) AS capacity_per_client
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      ORDER BY capacity_per_client DESC NULLS LAST
+      LIMIT 1;
+    original_sql: |
+      SELECT warehouse_name,
+             storage_capacity_units,
+             active_clients,
+             storage_capacity_units::numeric / NULLIF(active_clients, 0) AS capacity_per_client
+      FROM warehouse_master
+      WHERE active_flag
+      ORDER BY capacity_per_client DESC
+      LIMIT 1;
+    correction_note: |
+      Postgres sorts NULL first under DESC. Lucknow Regional Warehouse has
+      active_clients = 0 (status maintenance, active_flag true), so NULLIF gives a
+      NULL ratio and the original gold returned Lucknow with capacity_per_client
+      NULL. Correct top ratio is Bengaluru Fulfillment Center (124000 / 20 = 6200).
+      Added NULLS LAST; result is still 1 row.
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      1 -> 1.
+    key_columns: [warehouse_name, capacity_per_client]
+    expected_row_count_range: [1, 1]
+    notes: "TC-007. Derived ratio; NULLIF guards a zero client count."
+
+  - id: "wms3pl-s1-007"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active warehouses fall under each automation level?"
+    ground_truth_sql: |
+      SELECT automation_level,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      GROUP BY automation_level
+      ORDER BY warehouse_count DESC, automation_level;
+    original_sql: |
+      SELECT automation_level,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE active_flag
+      GROUP BY automation_level
+      ORDER BY warehouse_count DESC, automation_level;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      3 -> 3.
+    key_columns: [automation_level, warehouse_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-008. Automated | Semi-Automated | Manual."
+
+  - id: "wms3pl-s1-008"
+    tier: S1
+    tenant: wms3pl
+    question: "How many cities have more than one active warehouse, out of all cities holding an active warehouse?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS multi_warehouse_city_count,
+             (SELECT COUNT(DISTINCT city) FROM warehouse_master WHERE warehouse_status = 'active' AND active_flag)
+               AS active_warehouse_city_count
+      FROM (
+        SELECT city
+        FROM warehouse_master
+        WHERE warehouse_status = 'active' AND active_flag
+        GROUP BY city
+        HAVING COUNT(*) > 1
+      ) multi;
+    original_sql: |
+      SELECT COUNT(*) AS multi_warehouse_city_count,
+             (SELECT COUNT(DISTINCT city) FROM warehouse_master WHERE active_flag)
+               AS active_warehouse_city_count
+      FROM (
+        SELECT city
+        FROM warehouse_master
+        WHERE active_flag
+        GROUP BY city
+        HAVING COUNT(*) > 1
+      ) multi;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      1 -> 1.
+      Active-warehouse city count 8 -> 7 (maintenance warehouse excluded);
+      multi-warehouse city count stays 0.
+    key_columns: [multi_warehouse_city_count, active_warehouse_city_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-013. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s1-009"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active warehouses with pallet capacity above 10,000 and their daily order processing capacity."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             pallet_capacity,
+             daily_order_processing_capacity
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+        AND pallet_capacity > 10000
+      ORDER BY pallet_capacity DESC;
+    original_sql: |
+      SELECT warehouse_name,
+             pallet_capacity,
+             daily_order_processing_capacity
+      FROM warehouse_master
+      WHERE active_flag
+        AND pallet_capacity > 10000
+      ORDER BY pallet_capacity DESC;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      1 -> 1.
+    key_columns: [warehouse_name, pallet_capacity, daily_order_processing_capacity]
+    expected_row_count_range: [1, 1]
+    notes: "TC-014."
+
+  - id: "wms3pl-s1-010"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active warehouses use each warehouse management system?"
+    ground_truth_sql: |
+      SELECT warehouse_management_system,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE warehouse_status = 'active'
+        AND active_flag
+      GROUP BY warehouse_management_system
+      ORDER BY warehouse_count DESC;
+    original_sql: |
+      SELECT warehouse_management_system,
+             COUNT(*) AS warehouse_count
+      FROM warehouse_master
+      WHERE active_flag
+      GROUP BY warehouse_management_system
+      ORDER BY warehouse_count DESC;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status = 'active' AND
+      active_flag. Original filtered active_flag only, which let in the 1
+      maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
+      1 -> 1.
+    key_columns: [warehouse_management_system, warehouse_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-015. Single WMS ('Blue Yonder WMS') across the estate, so one row.
+
+  # ─── Client master ──────────────────────────────────────────────────────
+  - id: "wms3pl-s1-012"
+    tier: S1
+    tenant: wms3pl
+    question: "Show the number of active clients by industry."
+    ground_truth_sql: |
+      SELECT industry,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND company_type = 'client'
+        AND active_flag
+      GROUP BY industry
+      ORDER BY client_count DESC, industry;
+    original_sql: |
+      SELECT industry,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE active_flag
+      GROUP BY industry
+      ORDER BY client_count DESC, industry;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag, restricted
+      to company_type = 'client'. Original filtered active_flag only, which
+      counted 6 onboarding + 2 suspended clients; the operator company row is
+      status 'active' so company_type = 'client' is needed to keep it out (89
+      active clients). Rows 11 -> 10.
+    key_columns: [industry, client_count]
+    expected_row_count_range: [10, 10]
+    notes: "TC-018. 11 industries in the data."
+
+  - id: "wms3pl-s1-013"
+    tier: S1
+    tenant: wms3pl
+    question: "How are active clients distributed by primary sales channel?"
+    ground_truth_sql: |
+      SELECT primary_sales_channel,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND company_type = 'client'
+        AND active_flag
+      GROUP BY primary_sales_channel
+      ORDER BY client_count DESC, primary_sales_channel;
+    original_sql: |
+      SELECT primary_sales_channel,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE active_flag
+      GROUP BY primary_sales_channel
+      ORDER BY client_count DESC, primary_sales_channel;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag, restricted
+      to company_type = 'client'. Original filtered active_flag only, which
+      counted 6 onboarding + 2 suspended clients; the operator company row is
+      status 'active' so company_type = 'client' is needed to keep it out (89
+      active clients). Rows 5 -> 4.
+    key_columns: [primary_sales_channel, client_count]
+    expected_row_count_range: [4, 4]
+    notes: "TC-021. D2C | Marketplace | Omnichannel | Retail."
+
+  - id: "wms3pl-s1-014"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active clients are assigned to each SLA type?"
+    ground_truth_sql: |
+      SELECT sla_type,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND company_type = 'client'
+        AND active_flag
+      GROUP BY sla_type
+      ORDER BY client_count DESC, sla_type;
+    original_sql: |
+      SELECT sla_type,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE active_flag
+      GROUP BY sla_type
+      ORDER BY client_count DESC, sla_type;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag, restricted
+      to company_type = 'client'. Original filtered active_flag only, which
+      counted 6 onboarding + 2 suspended clients; the operator company row is
+      status 'active' so company_type = 'client' is needed to keep it out (89
+      active clients). Rows 4 -> 3.
+    key_columns: [sla_type, client_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-024. Enterprise | Premium | Standard."
+
+  - id: "wms3pl-s1-015"
+    tier: S1
+    tenant: wms3pl
+    question: "Show the number of active clients by billing cycle."
+    ground_truth_sql: |
+      SELECT billing_cycle,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND company_type = 'client'
+        AND active_flag
+      GROUP BY billing_cycle
+      ORDER BY client_count DESC, billing_cycle;
+    original_sql: |
+      SELECT billing_cycle,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE active_flag
+      GROUP BY billing_cycle
+      ORDER BY client_count DESC, billing_cycle;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag, restricted
+      to company_type = 'client'. Original filtered active_flag only, which
+      counted 6 onboarding + 2 suspended clients; the operator company row is
+      status 'active' so company_type = 'client' is needed to keep it out (89
+      active clients). Rows 4 -> 4.
+    key_columns: [billing_cycle, client_count]
+    expected_row_count_range: [4, 4]
+    notes: "TC-025. Fortnightly | Monthly | Quarterly."
+
+  - id: "wms3pl-s1-016"
+    tier: S1
+    tenant: wms3pl
+    question: "How many API-enabled active clients use each data sync frequency?"
+    ground_truth_sql: |
+      SELECT data_sync_frequency,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE api_integration_enabled
+        AND status = 'active'
+        AND company_type = 'client'
+        AND active_flag
+      GROUP BY data_sync_frequency
+      ORDER BY client_count DESC, data_sync_frequency;
+    original_sql: |
+      SELECT data_sync_frequency,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE api_integration_enabled
+        AND active_flag
+      GROUP BY data_sync_frequency
+      ORDER BY client_count DESC, data_sync_frequency;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag, restricted
+      to company_type = 'client'. Original filtered active_flag only, which
+      counted 6 onboarding + 2 suspended clients; the operator company row is
+      status 'active' so company_type = 'client' is needed to keep it out (89
+      active clients). Rows 3 -> 3.
+    key_columns: [data_sync_frequency, client_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-026. The api_integration_enabled gate is part of the question."
+
+  - id: "wms3pl-s1-017"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active client count by business region."
+    ground_truth_sql: |
+      SELECT business_region,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE status = 'active'
+        AND company_type = 'client'
+        AND active_flag
+      GROUP BY business_region
+      ORDER BY client_count DESC, business_region;
+    original_sql: |
+      SELECT business_region,
+             COUNT(*) AS client_count
+      FROM company_master
+      WHERE active_flag
+      GROUP BY business_region
+      ORDER BY client_count DESC, business_region;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag, restricted
+      to company_type = 'client'. Original filtered active_flag only, which
+      counted 6 onboarding + 2 suspended clients; the operator company row is
+      status 'active' so company_type = 'client' is needed to keep it out (89
+      active clients). Rows 5 -> 5.
+    key_columns: [business_region, client_count]
+    expected_row_count_range: [5, 5]
+    notes: |
+      TC-028. company_master.business_region (client geography), not
+      warehouse_master.warehouse_region — the catalog keeps both as separate dims.
+
+  - id: "wms3pl-s1-018"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank gold-priority active clients by their total expected monthly orders across active warehouse mappings."
+    original_question: "Rank high-priority active clients by expected monthly orders."
+    ground_truth_sql: |
+      SELECT cm.company_name AS client_name,
+             cm.client_priority,
+             SUM(cwc.expected_monthly_orders) AS expected_monthly_orders
+      FROM company_master cm
+      JOIN company_warehouse_config cwc ON cwc.company_id = cm.company_id
+      WHERE cm.client_priority = 'gold'
+        AND cm.status = 'active'
+        AND cm.active_flag
+        AND cwc.mapping_status = 'active'
+      GROUP BY cm.company_name, cm.client_priority
+      ORDER BY expected_monthly_orders DESC, client_name;
+    original_sql: |
+      SELECT cm.company_name AS client_name,
+             cm.client_priority,
+             SUM(cwc.expected_monthly_orders) AS expected_monthly_orders
+      FROM company_master cm
+      JOIN company_warehouse_config cwc ON cwc.company_id = cm.company_id
+      WHERE cm.client_priority = 'gold'
+        AND cm.active_flag
+        AND cwc.mapping_status = 'active'
+      GROUP BY cm.company_name, cm.client_priority
+      ORDER BY expected_monthly_orders DESC, client_name;
+    correction_note: |
+      Active rule: "active client" = status = 'active' AND active_flag (was
+      active_flag only). Rows 11 -> 11.
+      Question reworded to state exactly what the gold computes (gold-tier
+      priority; SUM over active mappings).
+    key_columns: [client_name, client_priority, expected_monthly_orders]
+    expected_row_count_range: [11, 11]
+    notes: |
+      TC-030. Two deviations. (1) VALUE-LITERAL: client_priority is
+      Gold | Silver | Bronze, so the workbook's 'High' maps to 'Gold'.
+      (2) COLUMN LOCATION: expected_monthly_orders lives on
+      company_warehouse_config, not company_master, so this needs the mapping
+      join and a SUM across the client's warehouses. Filed under S1 because the
+      join is only there to reach a mis-placed column.
+
+  # ─── Client-warehouse mapping ───────────────────────────────────────────
+  - id: "wms3pl-s1-019"
+    tier: S1
+    tenant: wms3pl
+    question: "Show the distribution of active client-warehouse mappings by mapping type."
+    ground_truth_sql: |
+      SELECT mapping_type,
+             COUNT(*) AS mapping_count
+      FROM company_warehouse_config
+      WHERE mapping_status = 'active'
+        AND active_flag
+      GROUP BY mapping_type
+      ORDER BY mapping_count DESC, mapping_type;
+    key_columns: [mapping_type, mapping_count]
+    expected_row_count_range: [2, 2]
+    notes: |
+      TC-036. The workbook's client_warehouse_mapping_id is
+      company_warehouse_config_id here; COUNT(*) over the filtered rows is
+      equivalent since the id is the PK.
+
+  - id: "wms3pl-s1-020"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active mappings exist for each warehouse role?"
+    ground_truth_sql: |
+      SELECT warehouse_role,
+             COUNT(*) AS mapping_count
+      FROM company_warehouse_config
+      WHERE mapping_status = 'active'
+        AND active_flag
+      GROUP BY warehouse_role
+      ORDER BY mapping_count DESC, warehouse_role;
+    key_columns: [warehouse_role, mapping_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-037. Roles: Both | Fulfillment | Returns."
+
+  - id: "wms3pl-s1-022"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active dedicated-storage mappings by warehouse and storage type."
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             storage_type,
+             COUNT(*) AS mapping_count
+      FROM company_warehouse_config
+      WHERE dedicated_storage
+        AND mapping_status = 'active'
+        AND active_flag
+      GROUP BY warehouse_name, storage_type
+      ORDER BY warehouse_name, storage_type;
+    key_columns: [warehouse_name, storage_type, mapping_count]
+    expected_row_count_range: [12, 12]
+    notes: |
+      TC-047. Two-column GROUP BY. The workbook models it as a warehouse join,
+      but warehouse_name is denormalised on the mapping — no join needed.
+
+  - id: "wms3pl-s1-023"
+    tier: S1
+    tenant: wms3pl
+    question: "Which warehouses have total allocation percentage above 100 percent across their active client mappings?"
+    original_question: "Which active warehouses have total client allocation percentages above 100 percent?"
+    ground_truth_sql: |
+      SELECT warehouse_name,
+             SUM(allocation_percentage) AS total_allocation_pct
+      FROM company_warehouse_config
+      WHERE mapping_status = 'active'
+        AND active_flag
+      GROUP BY warehouse_name
+      HAVING SUM(allocation_percentage) > 100
+      ORDER BY total_allocation_pct DESC;
+    correction_note: |
+      Question reworded to state exactly what the gold computes (SUM over the
+      client mappings that are active; the gold does not read warehouse_master).
+    key_columns: [warehouse_name, total_allocation_pct]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-045. Over-allocation exception — HAVING on the aggregate. Also
+      single-table: warehouse_name is denormalised on the mapping.
+
+  # ─── Product master ────────────────────────────────────────────────────
+  - id: "wms3pl-s1-024"
+    tier: S1
+    tenant: wms3pl
+    question: "Show the number of active products in each category."
+    ground_truth_sql: |
+      SELECT category,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY category
+      ORDER BY product_count DESC, category;
+    original_sql: |
+      SELECT category,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY category
+      ORDER BY product_count DESC, category;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 10 -> 10.
+    key_columns: [category, product_count]
+    expected_row_count_range: [10, 10]
+    notes: "TC-050. 10 categories."
+
+  - id: "wms3pl-s1-025"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all brands by their number of active products, highest first."
+    original_question: "Which brands have the largest number of active products?"
+    ground_truth_sql: |
+      SELECT brand,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY brand
+      ORDER BY product_count DESC, brand;
+    original_sql: |
+      SELECT brand,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY brand
+      ORDER BY product_count DESC, brand;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 45 -> 45.
+      Question reworded to state exactly what the gold computes (no top-N; all
+      rows returned ranked).
+    key_columns: [brand, product_count]
+    expected_row_count_range: [45, 45]
+    notes: "TC-051. Ranking by group count; no LIMIT in the workbook's intent."
+
+  - id: "wms3pl-s1-026"
+    tier: S1
+    tenant: wms3pl
+    question: "List active SKUs whose unit margin (selling price minus purchase price) is negative."
+    original_question: "List active SKUs with a negative unit margin."
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             selling_price,
+             purchase_price,
+             selling_price - purchase_price AS unit_margin
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+        AND selling_price - purchase_price < 0
+      ORDER BY unit_margin, sku_code;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             selling_price,
+             purchase_price,
+             selling_price - purchase_price AS unit_margin
+      FROM product_master
+      WHERE active_flag
+        AND selling_price - purchase_price < 0
+      ORDER BY unit_margin, sku_code;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 46 -> 33.
+      Question reworded to state exactly what the gold computes (unit margin =
+      selling_price - purchase_price).
+    key_columns: [sku_code, product_name, unit_margin]
+    expected_row_count_range: [33, 33]
+    notes: "TC-052. Derived measure in both the projection and the filter."
+
+  - id: "wms3pl-s1-027"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active products have a selling discount above 30 percent from MRP?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             mrp,
+             selling_price,
+             (mrp - selling_price) / NULLIF(mrp, 0) * 100 AS discount_pct
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+        AND (mrp - selling_price) / NULLIF(mrp, 0) * 100 > 30
+      ORDER BY discount_pct DESC, sku_code;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             mrp,
+             selling_price,
+             (mrp - selling_price) / NULLIF(mrp, 0) * 100 AS discount_pct
+      FROM product_master
+      WHERE active_flag
+        AND (mrp - selling_price) / NULLIF(mrp, 0) * 100 > 30
+      ORDER BY discount_pct DESC, sku_code;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 418 -> 359.
+    key_columns: [sku_code, product_name, discount_pct]
+    expected_row_count_range: [359, 359]
+    notes: "TC-053. Percentage arithmetic with a NULLIF guard on MRP."
+
+  - id: "wms3pl-s1-028"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active product count by storage type."
+    ground_truth_sql: |
+      SELECT storage_type,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY storage_type
+      ORDER BY product_count DESC, storage_type;
+    original_sql: |
+      SELECT storage_type,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY storage_type
+      ORDER BY product_count DESC, storage_type;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+    key_columns: [storage_type, product_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-054. product_master.storage_type is uniformly 'Ambient' here, so one
+      row. Note there are three different storage_type columns in the schema
+      (product / warehouse / location / mapping) — the catalog names them apart.
+
+  - id: "wms3pl-s1-029"
+    tier: S1
+    tenant: wms3pl
+    question: "List the ten active products with the highest volumetric weight."
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             weight_kg,
+             volumetric_weight
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      ORDER BY volumetric_weight DESC
+      LIMIT 10;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             weight_kg,
+             volumetric_weight
+      FROM product_master
+      WHERE active_flag
+      ORDER BY volumetric_weight DESC
+      LIMIT 10;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 10 -> 10.
+    key_columns: [sku_code, product_name, weight_kg, volumetric_weight]
+    expected_row_count_range: [10, 10]
+    notes: "TC-058."
+
+  - id: "wms3pl-s1-030"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active product distribution by ABC classification."
+    ground_truth_sql: |
+      SELECT abc_classification,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY abc_classification
+      ORDER BY abc_classification;
+    original_sql: |
+      SELECT abc_classification,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY abc_classification
+      ORDER BY abc_classification;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 3 -> 3.
+    key_columns: [abc_classification, product_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-059. A | B | C — ordered by class, not by count."
+
+  - id: "wms3pl-s1-031"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active product distribution by XYZ classification."
+    ground_truth_sql: |
+      SELECT xyz_classification,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY xyz_classification
+      ORDER BY xyz_classification;
+    original_sql: |
+      SELECT xyz_classification,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY xyz_classification
+      ORDER BY xyz_classification;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 3 -> 3.
+    key_columns: [xyz_classification, product_count]
+    expected_row_count_range: [3, 3]
+    notes: "TC-060. X | Y | Z."
+
+  - id: "wms3pl-s1-032"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active product count by country of origin."
+    ground_truth_sql: |
+      SELECT country_of_origin,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY country_of_origin
+      ORDER BY product_count DESC, country_of_origin;
+    original_sql: |
+      SELECT country_of_origin,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY country_of_origin
+      ORDER BY product_count DESC, country_of_origin;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+    key_columns: [country_of_origin, product_count]
+    expected_row_count_range: [1, 1]
+    notes: "TC-062. Uniformly 'India' in this dataset — one row."
+
+  - id: "wms3pl-s1-033"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active product distribution by department and category."
+    ground_truth_sql: |
+      SELECT department,
+             category,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY department, category
+      ORDER BY department, category;
+    original_sql: |
+      SELECT department,
+             category,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY department, category
+      ORDER BY department, category;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 23 -> 23.
+    key_columns: [department, category, product_count]
+    expected_row_count_range: [23, 23]
+    notes: "TC-063. Two-level grouping."
+
+  - id: "wms3pl-s1-035"
+    tier: S1
+    tenant: wms3pl
+    question: "List products marked discontinued and show their discontinued dates."
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             discontinued_date
+      FROM product_master
+      WHERE product_lifecycle_status = 'discontinued'
+      ORDER BY discontinued_date DESC NULLS LAST, sku_code;
+    correction_note: |
+      Scorer false-fail: agent returned product_id instead of sku_code, same 89
+      rows. key_columns trimmed from [sku_code, product_name, discontinued_date]
+      to [product_name, discontinued_date]. SQL unchanged.
+    key_columns: [product_name, discontinued_date]
+    expected_row_count_range: [89, 89]
+    notes: |
+      TC-065. No active_flag gate — the workbook deliberately asks for
+      discontinued products. Lifecycle values: Active | New | Phase Out |
+      Discontinued.
+
+  - id: "wms3pl-s1-036"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all clients by their number of active product SKUs, highest first."
+    original_question: "Which clients own the largest number of active product SKUs?"
+    ground_truth_sql: |
+      SELECT company_name AS client_name,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY company_name
+      ORDER BY product_count DESC, client_name;
+    original_sql: |
+      SELECT company_name AS client_name,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY company_name
+      ORDER BY product_count DESC, client_name;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 100 -> 100.
+      Question reworded to state exactly what the gold computes (no top-N; all
+      rows returned ranked).
+    key_columns: [client_name, product_count]
+    expected_row_count_range: [100, 100]
+    notes: |
+      TC-066. product_master carries a denormalised company_name, so the client
+      rollup needs no join to company_master.
+
+  - id: "wms3pl-s1-037"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active products are there, and how many have no marketplace identifier populated?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS active_product_count,
+             COUNT(*) FILTER (
+               WHERE marketplace_sku IS NULL
+                 AND amazon_asin IS NULL
+                 AND flipkart_fsn IS NULL
+                 AND myntra_style_code IS NULL
+                 AND shopify_product_id IS NULL
+             ) AS no_marketplace_identifier_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag;
+    original_sql: |
+      SELECT COUNT(*) AS active_product_count,
+             COUNT(*) FILTER (
+               WHERE marketplace_sku IS NULL
+                 AND amazon_asin IS NULL
+                 AND flipkart_fsn IS NULL
+                 AND myntra_style_code IS NULL
+                 AND shopify_product_id IS NULL
+             ) AS no_marketplace_identifier_count
+      FROM product_master
+      WHERE active_flag;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+    key_columns: [active_product_count, no_marketplace_identifier_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-067. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s1-038"
+    tier: S1
+    tenant: wms3pl
+    question: "Which active SKU has the highest calculated units per pallet?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             units_per_box,
+             boxes_per_carton,
+             cartons_per_pallet,
+             units_per_box * boxes_per_carton * cartons_per_pallet AS units_per_pallet
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      ORDER BY units_per_pallet DESC, sku_code
+      LIMIT 1;
+    original_sql: |
+      SELECT sku_code,
+             product_name,
+             units_per_box,
+             boxes_per_carton,
+             cartons_per_pallet,
+             units_per_box * boxes_per_carton * cartons_per_pallet AS units_per_pallet
+      FROM product_master
+      WHERE active_flag
+      ORDER BY units_per_pallet DESC, sku_code
+      LIMIT 1;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+    key_columns: [sku_code, product_name, units_per_pallet]
+    expected_row_count_range: [1, 1]
+    notes: "TC-068. Three-factor derived measure driving the superlative."
+
+  - id: "wms3pl-s1-039"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active product count by GST rate."
+    ground_truth_sql: |
+      SELECT gst_rate,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE product_status = 'active'
+        AND active_flag
+      GROUP BY gst_rate
+      ORDER BY gst_rate;
+    original_sql: |
+      SELECT gst_rate,
+             COUNT(*) AS product_count
+      FROM product_master
+      WHERE active_flag
+      GROUP BY gst_rate
+      ORDER BY gst_rate;
+    correction_note: |
+      Active rule: "active product" = product_status = 'active' AND active_flag.
+      Original filtered active_flag only, which is true for all 1200 products and
+      so let in 174 product_status = 'inactive' (1026 active). Rows 4 -> 4.
+    key_columns: [gst_rate, product_count]
+    expected_row_count_range: [4, 4]
+    notes: "TC-069. Numeric grouping key — ordered by the rate, not the count."

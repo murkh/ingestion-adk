@@ -1,0 +1,623 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# wms3pl S1 (single-table aggregation) — stock: inventory position, ledger
+# movements, stock adjustments
+# ──────────────────────────────────────────────────────────────────────────────
+# Conventions, tier definitions and the deviation policy live in s0-lookups.yaml.
+version: 1
+tenant: wms3pl
+tier: S1
+description: |
+  S1 (stock) — aggregations over inventory_master, inventory_transaction and
+  stock_adjustment. Covers workbook cases TC-075..TC-092 (inventory),
+  TC-099..TC-116 (ledger) and TC-218..TC-223 (adjustments).
+
+queries:
+  # ─── Inventory position ─────────────────────────────────────────────────
+  - id: "wms3pl-s1-040"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the total active inventory value by warehouse id?"
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(inventory_value) AS inventory_value
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY warehouse_id
+      ORDER BY inventory_value DESC;
+    key_columns: [warehouse_id, inventory_value]
+    expected_row_count_range: [7, 7]
+    notes: "TC-075. Grouped on the id, as the workbook specifies (see s2 for the named-warehouse variant)."
+
+  - id: "wms3pl-s1-041"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the total active inventory value by client id?"
+    ground_truth_sql: |
+      SELECT company_id AS client_id,
+             SUM(inventory_value) AS inventory_value
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY company_id
+      ORDER BY inventory_value DESC;
+    key_columns: [client_id, inventory_value]
+    expected_row_count_range: [95, 95]
+    notes: "TC-076. The workbook's client_id is company_id here."
+
+  - id: "wms3pl-s1-042"
+    tier: S1
+    tenant: wms3pl
+    question: "List the ten active inventory records with the highest stock age."
+    ground_truth_sql: |
+      SELECT sku_code,
+             product_name,
+             stock_age_days
+      FROM inventory_master
+      WHERE active_flag
+      ORDER BY stock_age_days DESC, sku_code
+      LIMIT 10;
+    key_columns: [sku_code, product_name, stock_age_days]
+    expected_row_count_range: [10, 10]
+    notes: "TC-077. inventory_master carries a denormalised product_name — no join."
+
+  - id: "wms3pl-s1-045"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total blocked inventory quantity by warehouse id."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(blocked_qty) AS blocked_qty
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY warehouse_id
+      ORDER BY blocked_qty DESC;
+    key_columns: [warehouse_id, blocked_qty]
+    expected_row_count_range: [7, 7]
+    notes: "TC-080."
+
+  - id: "wms3pl-s1-046"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total damaged inventory quantity by warehouse id."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(damaged_qty) AS damaged_qty
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY warehouse_id
+      ORDER BY damaged_qty DESC;
+    key_columns: [warehouse_id, damaged_qty]
+    expected_row_count_range: [7, 7]
+    notes: "TC-081. Stock-held damage; grn.damaged_qty is the inbound-receipt measure."
+
+  - id: "wms3pl-s1-047"
+    tier: S1
+    tenant: wms3pl
+    question: "Show allocated and reserved inventory quantities by warehouse id."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(allocated_qty) AS allocated_qty,
+             SUM(reserved_qty) AS reserved_qty
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY warehouse_id
+      ORDER BY warehouse_id;
+    key_columns: [warehouse_id, allocated_qty, reserved_qty]
+    expected_row_count_range: [7, 7]
+    notes: "TC-082. Two measures in one grouped result."
+
+  - id: "wms3pl-s1-048"
+    tier: S1
+    tenant: wms3pl
+    question: "How many active inventory records are there, and how many fail the quantity balance check between on-hand and status quantities?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS active_inventory_count,
+             COUNT(*) FILTER (
+               WHERE on_hand_qty <> available_qty + allocated_qty + reserved_qty
+                                   + blocked_qty + damaged_qty
+             ) AS balance_check_failure_count
+      FROM inventory_master
+      WHERE active_flag;
+    key_columns: [active_inventory_count, balance_check_failure_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-083. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s1-049"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active inventory record count by quality status."
+    ground_truth_sql: |
+      SELECT quality_status,
+             COUNT(*) AS inventory_record_count
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY quality_status
+      ORDER BY inventory_record_count DESC;
+    key_columns: [quality_status, inventory_record_count]
+    expected_row_count_range: [1, 1]
+    notes: "TC-084. inventory_master.quality_status is uniformly 'Released' here — one row."
+
+  - id: "wms3pl-s1-050"
+    tier: S1
+    tenant: wms3pl
+    question: "Show active inventory record count by stock condition."
+    ground_truth_sql: |
+      SELECT stock_condition,
+             COUNT(*) AS inventory_record_count
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY stock_condition
+      ORDER BY inventory_record_count DESC;
+    key_columns: [stock_condition, inventory_record_count]
+    expected_row_count_range: [2, 2]
+    notes: "TC-085. Good | Damaged."
+
+  - id: "wms3pl-s1-051"
+    tier: S1
+    tenant: wms3pl
+    question: "List the ten active SKU inventory records with the highest inventory value."
+    ground_truth_sql: |
+      SELECT sku_code,
+             warehouse_id,
+             inventory_value
+      FROM inventory_master
+      WHERE active_flag
+      ORDER BY inventory_value DESC, sku_code
+      LIMIT 10;
+    correction_note: |
+      Scorer false-fail: the agent's SQL (adds inventory_status = 'available',
+      harmless since the top 12 active records are all 'available') returns the
+      same 10 records. Question asks for the SKU records and their value, so
+      key_columns trimmed from [sku_code, warehouse_id, inventory_value] to
+      [sku_code, inventory_value]. SQL unchanged; rows 10 -> 10.
+    key_columns: [sku_code, inventory_value]
+    expected_row_count_range: [10, 10]
+    notes: "TC-086."
+
+  - id: "wms3pl-s1-052"
+    tier: S1
+    tenant: wms3pl
+    question: "What is the active inventory value by warehouse zone?"
+    ground_truth_sql: |
+      SELECT zone_code,
+             SUM(inventory_value) AS inventory_value
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY zone_code
+      ORDER BY inventory_value DESC;
+    key_columns: [zone_code, inventory_value]
+    expected_row_count_range: [6, 6]
+    notes: "TC-087. Six zones (ZONE-A..ZONE-F). Uses the denormalised zone_code, not a location join."
+
+  - id: "wms3pl-s1-053"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank all bin codes by total available inventory quantity, highest first, summing across warehouses where a bin code is reused."
+    original_question: "Which bins hold the highest available inventory quantity?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT bin_code,
+             SUM(available_qty) AS available_qty
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY bin_code
+      ORDER BY available_qty DESC;
+    correction_note: |
+      Reworded: gold groups by bin_code alone with no LIMIT, so it returns every bin
+      code ranked (2,525 rows). bin_code repeats across warehouses (2,525 codes vs
+      5,514 warehouse+bin pairs), so codes are summed across warehouses. Question
+      now states the grain and that the full ranking is wanted. SQL unchanged; rows
+      2525 -> 2525.
+    key_columns: [bin_code, available_qty]
+    expected_row_count_range: [2525, 2525]
+    notes: "TC-088. Only 3 bin codes (B001..B003) repeat across racks in this dataset."
+
+  - id: "wms3pl-s1-054"
+    tier: S1
+    tenant: wms3pl
+    question: "Show available inventory quantity by SKU and batch number."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT batch_number,
+             sku_code,
+             SUM(available_qty) AS available_qty
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY batch_number, sku_code
+      ORDER BY available_qty DESC, batch_number, sku_code;
+    original_sql: |
+      SELECT batch_number,
+             sku_code,
+             SUM(available_qty) AS available_qty
+      FROM inventory_master
+      WHERE active_flag
+        AND batch_number IS NOT NULL
+      GROUP BY batch_number, sku_code
+      ORDER BY available_qty DESC, batch_number, sku_code;
+    correction_note: |
+      Removed `batch_number IS NOT NULL`: neither question nor evidence asks to drop
+      un-batched stock. 5,591 of 9,670 active rows have NULL batch_number and hold
+      82,205 of 126,883 total available_qty (65%); the old gold silently dropped them
+      (4,077 groups). New gold returns all 5,495 (batch_number, sku_code) groups.
+    key_columns: [batch_number, sku_code, available_qty]
+    expected_row_count_range: [5495, 5495]
+    notes: "TC-089. Batch-level traceability grain."
+
+  - id: "wms3pl-s1-056"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total in-transit inventory quantity by warehouse id."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(in_transit_qty) AS in_transit_qty
+      FROM inventory_master
+      WHERE active_flag
+      GROUP BY warehouse_id
+      ORDER BY in_transit_qty DESC;
+    key_columns: [warehouse_id, in_transit_qty]
+    expected_row_count_range: [7, 7]
+    notes: "TC-092."
+
+  # ─── Inventory ledger ───────────────────────────────────────────────────
+  - id: "wms3pl-s1-057"
+    tier: S1
+    tenant: wms3pl
+    question: "Show total posted inventory movement quantity by transaction type."
+    original_question: "Show completed inventory movement quantity by transaction type."
+    ground_truth_sql: |
+      SELECT transaction_type,
+             SUM(transaction_qty) AS transaction_qty
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY transaction_type
+      ORDER BY transaction_qty DESC;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Rows 8 -> 8.
+    key_columns: [transaction_type, transaction_qty]
+    expected_row_count_range: [8, 8]
+    notes: |
+      TC-099. VALUE-LITERAL DEVIATION (applies to every ledger case below): the
+      workbook filters transaction_status = 'completed'; the only value present is
+      'Posted'.
+
+  - id: "wms3pl-s1-059"
+    tier: S1
+    tenant: wms3pl
+    question: "Which single warehouse id has the highest total posted inventory movement quantity?"
+    original_question: "Which warehouse id has the highest completed inventory movement quantity?"
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(transaction_qty) AS transaction_qty
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY warehouse_id
+      ORDER BY transaction_qty DESC
+      LIMIT 1;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Also states 'single' (LIMIT 1): WH0008 (31,951) is the top of 7
+      warehouses. Rows 1 -> 1.
+    key_columns: [warehouse_id, transaction_qty]
+    expected_row_count_range: [1, 1]
+    notes: "TC-101."
+
+  - id: "wms3pl-s1-060"
+    tier: S1
+    tenant: wms3pl
+    question: "Which ten SKUs have the highest total posted inventory movement quantity?"
+    original_question: "Which SKUs have the highest completed inventory movement quantity?"
+    ground_truth_sql: |
+      SELECT sku_code,
+             SUM(transaction_qty) AS transaction_qty
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY sku_code
+      ORDER BY transaction_qty DESC, sku_code
+      LIMIT 10;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Also states the top-10 cut (LIMIT 10, ties by sku_code); 1,941 SKUs
+      exist. Rows 10 -> 10.
+    key_columns: [sku_code, transaction_qty]
+    expected_row_count_range: [10, 10]
+    notes: "TC-102. Top-10 read of an open-ended 'which SKUs' ranking."
+
+  - id: "wms3pl-s1-061"
+    tier: S1
+    tenant: wms3pl
+    question: "How many posted inventory transactions are there, and how many fail the before-plus-movement-equals-after quantity check?"
+    original_question: "How many completed inventory transactions are there, and how many fail the before-plus-movement-equals-after quantity check?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS posted_transaction_count,
+             COUNT(*) FILTER (WHERE after_qty <> before_qty + transaction_qty)
+               AS quantity_check_failure_count
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted';
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Rows 1 -> 1.
+    key_columns: [posted_transaction_count, quantity_check_failure_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-103. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s1-062"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted inventory transaction count by source system."
+    original_question: "Show completed inventory transaction count by source system."
+    ground_truth_sql: |
+      SELECT source_system,
+             COUNT(*) AS transaction_count
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY source_system
+      ORDER BY transaction_count DESC;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Rows 1 -> 1.
+    key_columns: [source_system, transaction_count]
+    expected_row_count_range: [1, 1]
+    notes: "TC-104. source_system is uniformly 'WMS' — one row."
+
+  - id: "wms3pl-s1-063"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank users by the number of posted inventory transactions they performed."
+    original_question: "Rank users by the number of completed inventory transactions they performed."
+    ground_truth_sql: |
+      SELECT performed_by,
+             COUNT(*) AS transaction_count
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY performed_by
+      ORDER BY transaction_count DESC, performed_by;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Rows 7048 -> 7048.
+    key_columns: [performed_by, transaction_count]
+    expected_row_count_range: [7048, 7048]
+    notes: "TC-106. Operator productivity ranking."
+
+  - id: "wms3pl-s1-064"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted inventory transaction value by reference document type."
+    original_question: "Show completed inventory transaction value by reference document type."
+    ground_truth_sql: |
+      SELECT reference_document_type,
+             SUM(transaction_value) AS transaction_value
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY reference_document_type
+      ORDER BY transaction_value DESC;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Rows 6 -> 6.
+    key_columns: [reference_document_type, transaction_value]
+    expected_row_count_range: [6, 6]
+    notes: "TC-107. GRN | Shipment | Return | Cycle Count | Stock Adjustment | Opening Balance."
+
+  - id: "wms3pl-s1-065"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank the reasons for posted inventory transactions by number of transactions, most common first."
+    original_question: "What are the most common reasons for completed inventory transactions?"
+    ground_truth_sql: |
+      SELECT transaction_reason,
+             COUNT(*) AS transaction_count
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY transaction_reason
+      ORDER BY transaction_count DESC, transaction_reason;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Also states that every reason is ranked (no top-N; 26 rows). Rows
+      26 -> 26.
+    key_columns: [transaction_reason, transaction_count]
+    expected_row_count_range: [26, 26]
+    notes: "TC-113."
+
+  - id: "wms3pl-s1-066"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted inventory transaction count by quality status."
+    original_question: "Show completed inventory transaction count by quality status."
+    ground_truth_sql: |
+      SELECT quality_status,
+             COUNT(*) AS transaction_count
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+      GROUP BY quality_status
+      ORDER BY transaction_count DESC;
+    correction_note: |
+      Reworded: 'completed' matches no transaction_status value (only 'posted'
+      exists, 93,093 rows); wording now names the status the gold filters on. SQL
+      unchanged. Rows 1 -> 1.
+    key_columns: [quality_status, transaction_count]
+    expected_row_count_range: [1, 1]
+    notes: "TC-115. Ledger quality_status is uniformly 'Released' — one row."
+
+  - id: "wms3pl-s1-067"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted putaway quantity by source and destination location."
+    original_question: "Show completed internal inventory movement quantity between warehouse locations."
+    ground_truth_sql: |
+      SELECT from_location_id,
+             to_location_id,
+             SUM(transaction_qty) AS transaction_qty
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+        AND transaction_type = 'putaway'
+      GROUP BY from_location_id, to_location_id
+      ORDER BY transaction_qty DESC, from_location_id, to_location_id;
+    original_sql: |
+      SELECT from_location_id,
+             to_location_id,
+             SUM(transaction_qty) AS transaction_qty
+      FROM inventory_transaction
+      WHERE transaction_status = 'posted'
+        AND transaction_type IN ('putaway', 'cycle count', 'adjustment')
+      GROUP BY from_location_id, to_location_id
+      ORDER BY transaction_qty DESC, from_location_id, to_location_id;
+    correction_note: |
+      'cycle count' and 'adjustment' are stock corrections, not movements between
+      locations: among posted rows they carry only from_location_id (709/2840 and
+      783/783) and never to_location_id, so they cannot be a from->to move. Only
+      'putaway' (the one workbook type, Putaway, that exists here) is an internal
+      relocation. Old gold mixed in 3,623 correction rows (4,300 groups); new gold
+      keeps putaway only: 5,188 posted rows -> 3,037 (from, to) groups. Note
+      from_location_id is NULL for every putaway row in this dataset.
+      Reworded: gold keeps transaction_type = 'putaway' only (see earlier
+      correction_note), and 'completed' matches no status (only 'posted'); wording
+      now names putaway and posted instead of the vague 'internal movement'. SQL
+      unchanged; rows 3037 -> 3037.
+    key_columns: [from_location_id, to_location_id, transaction_qty]
+    expected_row_count_range: [3037, 3037]
+    notes: |
+      TC-116. VALUE-LITERAL DEVIATION: the workbook's
+      IN ('Transfer','Putaway','Replenishment') has only 'Putaway' in this
+      dataset — real transaction_type values are Adjustment | Cycle Count | GRN |
+      Opening Balance | Putaway | Return | Scrap | Shipment. Substituted the
+      internal-movement set that does exist.
+
+  # ─── Stock adjustments ──────────────────────────────────────────────────
+  - id: "wms3pl-s1-068"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted active stock adjustment quantity by adjustment type."
+    ground_truth_sql: |
+      SELECT adjustment_type,
+             SUM(adjustment_quantity) AS adjustment_quantity
+      FROM stock_adjustment
+      WHERE active_flag
+        AND adjustment_status = 'posted'
+      GROUP BY adjustment_type
+      ORDER BY adjustment_quantity DESC;
+    key_columns: [adjustment_type, adjustment_quantity]
+    expected_row_count_range: [2, 2]
+    notes: "TC-218. Increase | Decrease."
+
+  - id: "wms3pl-s1-069"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted active stock adjustment value by warehouse id."
+    ground_truth_sql: |
+      SELECT warehouse_id,
+             SUM(adjustment_value) AS adjustment_value
+      FROM stock_adjustment
+      WHERE active_flag
+        AND adjustment_status = 'posted'
+      GROUP BY warehouse_id
+      ORDER BY adjustment_value DESC;
+    key_columns: [warehouse_id, adjustment_value]
+    expected_row_count_range: [7, 7]
+    notes: "TC-219."
+
+  - id: "wms3pl-s1-070"
+    tier: S1
+    tenant: wms3pl
+    question: "Rank active stock adjustment reasons by number of adjustments, most common first."
+    original_question: "What are the most common active stock adjustment reasons?"
+    ground_truth_sql: |
+      SELECT reason_description,
+             COUNT(*) AS adjustment_count
+      FROM stock_adjustment
+      WHERE active_flag
+      GROUP BY reason_description
+      ORDER BY adjustment_count DESC, reason_description;
+    correction_note: |
+      Reworded: gold ranks every reason (no LIMIT, 6 rows) and has no status gate;
+      wording now says full ranking and the count measure. SQL unchanged; rows 6 ->
+      6.
+    key_columns: [reason_description, adjustment_count]
+    expected_row_count_range: [6, 6]
+    notes: "TC-220. Six reason descriptions; no status gate in the workbook's spec."
+
+  - id: "wms3pl-s1-071"
+    tier: S1
+    tenant: wms3pl
+    question: "How many posted active stock adjustments are there, and how many fail the quantity-before-plus-adjustment-equals-quantity-after check?"
+    ground_truth_sql: |
+      SELECT COUNT(*) AS posted_adjustment_count,
+             COUNT(*) FILTER (WHERE quantity_after <> quantity_before + adjustment_quantity)
+               AS quantity_check_failure_count
+      FROM stock_adjustment
+      WHERE active_flag
+        AND adjustment_status = 'posted';
+    key_columns: [posted_adjustment_count, quantity_check_failure_count]
+    expected_row_count_range: [1, 1]
+    notes: |
+      TC-222. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s1-072"
+    tier: S1
+    tenant: wms3pl
+    question: "Show posted stock adjustment quantity by zone, aisle, and rack."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT zone_code,
+             aisle_code,
+             rack_code,
+             SUM(adjustment_quantity) AS adjustment_quantity
+      FROM stock_adjustment
+      WHERE active_flag
+        AND adjustment_status = 'posted'
+      GROUP BY zone_code, aisle_code, rack_code
+      ORDER BY adjustment_quantity DESC, zone_code, aisle_code, rack_code;
+    key_columns: [zone_code, aisle_code, rack_code, adjustment_quantity]
+    expected_row_count_range: [265, 265]
+    notes: "TC-223. Three-level location drill-down."

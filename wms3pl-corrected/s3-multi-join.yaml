@@ -1,0 +1,697 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# wms3pl S3 (three-table join) eval queries
+# ──────────────────────────────────────────────────────────────────────────────
+# Conventions, tier definitions, the deviation policy, the TWO-HOP SKU rule and
+# the 10,000-row guardrail rule live in s0-lookups.yaml / s2-joins.yaml.
+#
+# GRAIN DISCIPLINE: from three tables up, the dominant failure mode is fan-out —
+# joining a 1-row master to two many-row facts multiplies the measures. Most golds
+# below aggregate each fact to the grouping key in a CTE and only then join. That
+# pattern is deliberate and is what the catalog's join_hint fields describe.
+version: 1
+tenant: wms3pl
+tier: S3
+description: |
+  S3 — three-table joins across the inbound chain (PO -> ASN -> GRN), the
+  outbound chain (order -> pick -> pack -> ship), the reverse chain
+  (shipment -> delivery -> return) and the stock-reconciliation chain
+  (GRN/adjustment -> ledger -> inventory). Covers workbook cases TC-146..TC-151,
+  TC-179, TC-189, TC-213..TC-216, TC-227, TC-229/230, TC-240/241, TC-243/244.
+
+queries:
+  # ─── Inbound: PO -> ASN -> GRN ──────────────────────────────────────────
+  - id: "wms3pl-s3-001"
+    tier: S3
+    tenant: wms3pl
+    question: "Show purchase-order-level ASN quantity, received quantity, and accepted quantity."
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH asn_agg AS (
+        SELECT purchase_order_id,
+               SUM(total_quantity) AS asn_quantity
+        FROM asn
+        WHERE active_flag
+        GROUP BY purchase_order_id
+      ),
+      grn_agg AS (
+        SELECT purchase_order_id,
+               SUM(total_received_qty) AS received_qty,
+               SUM(accepted_qty) AS accepted_qty
+        FROM grn
+        WHERE active_flag
+        GROUP BY purchase_order_id
+      )
+      SELECT po.purchase_order_no,
+             po.vendor_name AS supplier_name,
+             a.asn_quantity,
+             g.received_qty,
+             g.accepted_qty
+      FROM purchase_order po
+      JOIN asn_agg a ON a.purchase_order_id = po.purchase_order_id
+      JOIN grn_agg g ON g.purchase_order_id = po.purchase_order_id
+      WHERE po.active_flag
+      ORDER BY po.purchase_order_no
+      LIMIT 5000;
+    key_columns: [purchase_order_no, asn_quantity, received_qty, accepted_qty]
+    expected_row_count_range: [2213, 2213]
+    notes: |
+      TC-146. Each fact is pre-aggregated to purchase_order_id so the ASN quantity
+      is not multiplied by the GRN count (and vice versa) — the canonical
+      fan-out guard for this chain.
+
+  - id: "wms3pl-s3-002"
+    tier: S3
+    tenant: wms3pl
+    question: "What is the average time from purchase order date to ASN dispatch and from ASN dispatch to GRN receipt for each supplier?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT po.vendor_name AS supplier_name,
+             AVG(a.dispatch_date - po.purchase_order_date) AS avg_po_to_dispatch_days,
+             AVG(g.receipt_date - a.dispatch_date) AS avg_dispatch_to_receipt_days
+      FROM purchase_order po
+      JOIN asn a ON a.purchase_order_id = po.purchase_order_id
+      JOIN grn g ON g.asn_id = a.asn_id
+      WHERE po.active_flag
+        AND a.active_flag
+        AND g.active_flag
+      GROUP BY po.vendor_name
+      ORDER BY avg_dispatch_to_receipt_days DESC, supplier_name;
+    key_columns: [supplier_name, avg_po_to_dispatch_days, avg_dispatch_to_receipt_days]
+    expected_row_count_range: [36, 36]
+    notes: |
+      TC-147. Splits inbound lead time into the vendor-controlled leg and the
+      transit leg. Safe to chain-join without CTEs because asn:grn is effectively
+      1:1 here (2,227 ASNs / 2,213 GRNs) and the aggregate is an AVG, not a SUM.
+
+  - id: "wms3pl-s3-003"
+    tier: S3
+    tenant: wms3pl
+    question: "Which purchase orders have a GRN total amount greater than the original purchase order total amount?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH grn_agg AS (
+        SELECT purchase_order_id,
+               SUM(total_amount) AS grn_total_amount
+        FROM grn
+        WHERE active_flag
+        GROUP BY purchase_order_id
+      ),
+      asn_agg AS (
+        SELECT purchase_order_id,
+               SUM(shipment_value) AS asn_shipment_value
+        FROM asn
+        WHERE active_flag
+        GROUP BY purchase_order_id
+      )
+      SELECT po.purchase_order_no,
+             po.total_amount AS purchase_order_value,
+             a.asn_shipment_value,
+             g.grn_total_amount
+      FROM purchase_order po
+      JOIN asn_agg a ON a.purchase_order_id = po.purchase_order_id
+      JOIN grn_agg g ON g.purchase_order_id = po.purchase_order_id
+      WHERE po.active_flag
+        AND g.grn_total_amount > po.total_amount
+      ORDER BY g.grn_total_amount - po.total_amount DESC, po.purchase_order_no
+      LIMIT 5000;
+    key_columns: [purchase_order_no, purchase_order_value, grn_total_amount]
+    expected_row_count_range: [412, 412]
+    notes: "TC-148. Over-billing exception across all three inbound documents."
+
+  - id: "wms3pl-s3-004"
+    tier: S3
+    tenant: wms3pl
+    question: "How many suppliers had a goods receipt dated after both the purchase order expected delivery date and the ASN expected arrival date, out of all suppliers with an active PO-ASN-GRN chain (any status)?"
+    original_question: "How many suppliers completed a receipt after both the purchase order expected delivery date and the ASN expected arrival date, out of all suppliers with a completed inbound chain?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT COUNT(*) AS late_supplier_count,
+             (SELECT COUNT(DISTINCT po.vendor_name)
+              FROM purchase_order po
+              JOIN asn a ON a.purchase_order_id = po.purchase_order_id
+              JOIN grn g ON g.asn_id = a.asn_id
+              WHERE po.active_flag
+                AND a.active_flag
+                AND g.active_flag) AS inbound_supplier_count
+      FROM (
+        SELECT po.vendor_name
+        FROM purchase_order po
+        JOIN asn a ON a.purchase_order_id = po.purchase_order_id
+        JOIN grn g ON g.asn_id = a.asn_id
+        WHERE po.active_flag
+          AND a.active_flag
+          AND g.active_flag
+          AND g.receipt_date > po.expected_delivery_date
+          AND g.receipt_date > a.expected_arrival_date
+        GROUP BY po.vendor_name
+      ) late;
+    key_columns: [late_supplier_count, inbound_supplier_count]
+    expected_row_count_range: [1, 1]
+    correction_note: |
+      Question said "completed" receipt / inbound chain, but the gold applies no
+      status filter (any active PO, ASN and GRN row counts). Reworded to say so;
+      SQL unchanged, still 1 row (0 late suppliers of 36).
+    notes: |
+      TC-150. RESHAPED from a bare row filter to a population total plus a
+      filtered violation count, because the filter legitimately returns 0 rows
+      on this dataset and the grader passes ANY empty result (compare.py skips
+      the key-column check when a result set is empty). A 0-row gold is therefore
+      free credit for a broken query. Same tables and same predicate logic, so
+      the tier is unchanged; the answer is now one row whose population total
+      a wrong table or filter cannot reproduce.
+
+  - id: "wms3pl-s3-005"
+    tier: S3
+    tenant: wms3pl
+    question: "For each active warehouse, show the expected inbound quantity (total quantity on its ASNs) and the accepted receipt quantity (accepted quantity on its GRNs)."
+    original_question: "Show active expected inbound quantity and accepted receipt quantity by warehouse."
+    ground_truth_sql: |
+      WITH asn_agg AS (
+        SELECT warehouse_id,
+               SUM(total_quantity) AS asn_expected_quantity
+        FROM asn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      grn_agg AS (
+        SELECT warehouse_id,
+               SUM(accepted_qty) AS accepted_qty
+        FROM grn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             a.asn_expected_quantity,
+             g.accepted_qty
+      FROM warehouse_master wm
+      JOIN asn_agg a ON a.warehouse_id = wm.warehouse_id
+      JOIN grn_agg g ON g.warehouse_id = wm.warehouse_id
+      WHERE wm.warehouse_status = 'active'
+        AND wm.active_flag
+      ORDER BY a.asn_expected_quantity DESC;
+    original_sql: |
+      WITH asn_agg AS (
+        SELECT warehouse_id,
+               SUM(total_quantity) AS asn_expected_quantity
+        FROM asn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      grn_agg AS (
+        SELECT warehouse_id,
+               SUM(accepted_qty) AS accepted_qty
+        FROM grn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      )
+      SELECT wm.warehouse_name,
+             a.asn_expected_quantity,
+             g.accepted_qty
+      FROM warehouse_master wm
+      JOIN asn_agg a ON a.warehouse_id = wm.warehouse_id
+      JOIN grn_agg g ON g.warehouse_id = wm.warehouse_id
+      WHERE wm.active_flag
+      ORDER BY a.asn_expected_quantity DESC;
+    correction_note: |
+      Active rule: "active warehouse" = warehouse_status 'active' AND active_flag
+      (one warehouse is in maintenance). The maintenance warehouse has no ASN/GRN
+      rows so the result is unchanged at 7 rows -> 7 rows (e.g. Bhiwandi 29602 / 27941).
+      Question reworded: "expected inbound" = ASN total_quantity (not GRN
+      total_expected_qty, which omits ASNs not yet received); accepted = GRN
+      accepted_qty; both over active rows of all statuses.
+    key_columns: [warehouse_name, asn_expected_quantity, accepted_qty]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-151. Both facts hang off the same warehouse, so each is aggregated to
+      warehouse_id first — a direct three-way join would cross-multiply ASNs by
+      GRNs within each site.
+
+  - id: "wms3pl-s3-006"
+    tier: S3
+    tenant: wms3pl
+    question: "Which GRNs with status posted or closed (the completed receipts) have accepted quantity, linked inventory transaction quantity, and current on-hand quantity that do not reconcile?"
+    original_question: "Which completed GRNs have accepted quantity, linked inventory transaction quantity, and current on-hand quantity that do not reconcile?"
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT g.grn_number,
+             g.accepted_qty,
+             it.transaction_qty,
+             it.after_qty,
+             im.on_hand_qty
+      FROM grn g
+      JOIN inventory_transaction it ON it.transaction_id = g.inventory_transaction_id
+      JOIN inventory_master im ON im.inventory_id = it.inventory_id
+      WHERE g.active_flag
+        AND im.active_flag
+        AND g.grn_status IN ('posted', 'closed')
+        AND it.transaction_status = 'posted'
+        AND (g.accepted_qty <> it.transaction_qty
+             OR it.after_qty <> im.on_hand_qty
+             OR g.accepted_qty <> im.on_hand_qty)
+      ORDER BY g.grn_number
+      LIMIT 5000;
+    original_sql: |
+      SELECT g.grn_number,
+             g.accepted_qty,
+             it.transaction_qty,
+             it.after_qty,
+             im.on_hand_qty
+      FROM grn g
+      JOIN inventory_transaction it ON it.transaction_id = g.inventory_transaction_id
+      JOIN inventory_master im ON im.inventory_id = it.inventory_id
+      WHERE g.active_flag
+        AND im.active_flag
+        AND it.transaction_status = 'posted'
+        AND (g.accepted_qty <> it.transaction_qty OR it.after_qty <> im.on_hand_qty)
+      ORDER BY g.grn_number
+      LIMIT 5000;
+    correction_note: |
+      grn_status values in the data: draft, receiving, quality check, posted,
+      closed, cancelled -- there is no "completed". Original gold had no status
+      filter, so draft/receiving/QC/cancelled GRNs were counted as "completed".
+      Now only posted and closed GRNs count (1252 + 411 = 1663 active GRNs).
+      Also added the third pairwise check accepted_qty <> on_hand_qty, which the
+      question names (accepted vs transaction vs on-hand). Every posted/closed GRN
+      breaks at least one hop (later movements change on_hand_qty), so the result
+      is all 1663. 2212 -> 1663 rows.
+    key_columns: [grn_number, accepted_qty, transaction_qty, on_hand_qty]
+    expected_row_count_range: [1663, 1663]
+    notes: |
+      TC-149. Three-hop inbound traceability: receipt -> ledger -> stock. The OR
+      catches a break at either hop. Non-empty is expected — later movements move
+      on_hand_qty on after the GRN posted.
+
+  # ─── Outbound cycle times ───────────────────────────────────────────────
+  - id: "wms3pl-s3-007"
+    tier: S3
+    tenant: wms3pl
+    question: "By warehouse, what is the average time in hours from the sales order date to pick completion and from pick completion to pack completion, for orders whose pick and pack have an end time recorded?"
+    original_question: "What is the average order-to-pick-completion and pick-to-pack-completion time by warehouse?"
+    correction_note: |
+      Ambiguous-both-ok: the order start point can be the order timestamp
+      (created_date, ~8.9h to pick) or the sales_order_date (a DATE = midnight,
+      ~24.5h). Gold uses sales_order_date and requires pick_end_time and
+      packing_end_time to be present (no pick_list_status/packing_status filter).
+      Question reworded to state this; SQL unchanged, 7 rows.
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT so.warehouse_name,
+             AVG(EXTRACT(EPOCH FROM (pl.pick_end_time - so.sales_order_date)) / 3600)
+               AS avg_order_to_pick_hours,
+             AVG(EXTRACT(EPOCH FROM (pk.packing_end_time - pl.pick_end_time)) / 3600)
+               AS avg_pick_to_pack_hours
+      FROM sales_order so
+      JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
+      JOIN packing pk ON pk.pick_list_id = pl.pick_list_id
+      WHERE so.active_flag
+        AND pl.active_flag
+        AND pk.active_flag
+        AND pl.pick_end_time IS NOT NULL
+        AND pk.packing_end_time IS NOT NULL
+      GROUP BY so.warehouse_name
+      ORDER BY avg_order_to_pick_hours DESC;
+    key_columns: [warehouse_name, avg_order_to_pick_hours, avg_pick_to_pack_hours]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-179. sales_order_date is a date and pick_end_time a timestamp, so the
+      subtraction yields an interval — EXTRACT(EPOCH ...)/3600 for hours.
+
+  - id: "wms3pl-s3-008"
+    tier: S3
+    tenant: wms3pl
+    question: "For active sales orders, what is the average time in hours from the sales order date to shipment dispatch (order to packing to shipment, dispatched shipments only), by warehouse?"
+    original_question: "What is the average active sales-order-to-dispatch time by warehouse?"
+    correction_note: |
+      Ambiguous-both-ok: start point can be created_date (~23h) or the
+      sales_order_date midnight (~39h); path can be shipment.sales_order_id or via
+      packing. Gold uses sales_order_date and the packing hop, dispatched
+      (dispatch_date_time not null) active shipments only. Question reworded to
+      say so; SQL unchanged, 7 rows.
+    ground_truth_sql: |
+      SELECT so.warehouse_name,
+             AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - so.sales_order_date)) / 3600)
+               AS avg_order_to_dispatch_hours
+      FROM sales_order so
+      JOIN packing pk ON pk.sales_order_id = so.sales_order_id
+      JOIN shipment s ON s.packing_id = pk.packing_id
+      WHERE so.active_flag
+        AND pk.active_flag
+        AND s.active_flag
+        AND s.dispatch_date_time IS NOT NULL
+      GROUP BY so.warehouse_name
+      ORDER BY avg_order_to_dispatch_hours DESC;
+    key_columns: [warehouse_name, avg_order_to_dispatch_hours]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-189. Uses packing.sales_order_id as the middle hop, as the workbook
+      specifies — shipment.sales_order_id would make this a two-table query.
+
+  # ─── Reverse chain ──────────────────────────────────────────────────────
+  - id: "wms3pl-s3-009"
+    tier: S3
+    tenant: wms3pl
+    question: "For each carrier, how many active returns of each type (RTO vs customer return) came back through that carrier's deliveries? One row per carrier and return type."
+    original_question: "Show carrier-wise active RTO and customer return counts."
+    correction_note: |
+      Ambiguous-both-ok: wide (pivoted) vs long output, and carrier reached via
+      returns.shipment_id vs the shipment -> delivery -> return chain (29 returns
+      differ when the shipment/delivery is soft-deleted). Gold is long format
+      through delivery with active shipment, delivery and return. Question
+      reworded to say so; SQL unchanged, 14 rows (7 carriers x 2 types).
+    ground_truth_sql: |
+      SELECT s.carrier_name,
+             r.return_type,
+             COUNT(DISTINCT r.return_id) AS return_count
+      FROM shipment s
+      JOIN delivery d ON d.shipment_id = s.shipment_id
+      JOIN returns r ON r.delivery_id = d.delivery_id
+      WHERE s.active_flag
+        AND d.active_flag
+        AND r.active_flag
+      GROUP BY s.carrier_name, r.return_type
+      ORDER BY s.carrier_name, r.return_type;
+    key_columns: [carrier_name, return_type, return_count]
+    expected_row_count_range: [14, 14]
+    notes: "TC-213. RTO vs Customer Return split per carrier."
+
+  - id: "wms3pl-s3-010"
+    tier: S3
+    tenant: wms3pl
+    question: "Rank all carriers by failed delivery rate (failed deliveries as a percent of deliveries), showing the return rate (returns as a percent of shipments) alongside."
+    original_question: "Rank carriers by failed delivery rate and subsequent return rate."
+    correction_note: |
+      Self-scan: original did not define either rate or the ranking key. Gold
+      ranks by failed_delivery_rate_pct DESC (ties by carrier name); return rate
+      = distinct returns / distinct shipments. Question reworded; SQL unchanged,
+      7 rows.
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT s.carrier_name,
+             COUNT(DISTINCT s.shipment_id) AS shipment_count,
+             COUNT(DISTINCT d.delivery_id) FILTER (WHERE d.delivery_result = 'failed')::numeric
+               / NULLIF(COUNT(DISTINCT d.delivery_id), 0) * 100 AS failed_delivery_rate_pct,
+             COUNT(DISTINCT r.return_id)::numeric
+               / NULLIF(COUNT(DISTINCT s.shipment_id), 0) * 100 AS return_rate_pct
+      FROM shipment s
+      LEFT JOIN delivery d ON d.shipment_id = s.shipment_id AND d.active_flag
+      LEFT JOIN returns r ON r.delivery_id = d.delivery_id AND r.active_flag
+      WHERE s.active_flag
+      GROUP BY s.carrier_name
+      ORDER BY failed_delivery_rate_pct DESC, s.carrier_name;
+    key_columns: [carrier_name, failed_delivery_rate_pct, return_rate_pct]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-243. Two rates on one row. LEFT JOINs keep carriers with no
+      deliveries/returns in the ranking; COUNT DISTINCT everywhere because the
+      two-level join fans out shipments.
+
+  - id: "wms3pl-s3-011"
+    tier: S3
+    tenant: wms3pl
+    question: "For stock-updated active returns, show the linked inventory transaction quantity and current on-hand quantity."
+    ground_truth_sql: |
+      SELECT r.return_no,
+             r.inventory_transaction_id,
+             it.transaction_qty,
+             im.on_hand_qty
+      FROM returns r
+      JOIN inventory_transaction it ON it.transaction_id = r.inventory_transaction_id
+      JOIN inventory_master im ON im.inventory_id = it.inventory_id
+      WHERE r.active_flag
+        AND r.stock_updated
+      ORDER BY r.return_no
+      LIMIT 5000;
+    key_columns: [return_no, transaction_qty, on_hand_qty]
+    expected_row_count_range: [3189, 3189]
+    notes: "TC-215. Reverse-flow traceability: return -> restock movement -> current stock."
+
+  - id: "wms3pl-s3-012"
+    tier: S3
+    tenant: wms3pl
+    question: "Rank client and sales channel combinations by total return value, counting only active returns on deliveries whose result was 'delivered'."
+    original_question: "Which clients and sales channels have the highest return value after successful delivery?"
+    correction_note: |
+      Self-scan: "highest" had no top-N; gold returns every client x channel
+      combination ranked by return_value DESC (358 rows). "Successful delivery"
+      = delivery_result 'delivered'. Question reworded; SQL unchanged.
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT so.company_name AS client_name,
+             so.sales_channel,
+             COUNT(DISTINCT r.return_id) AS return_count,
+             SUM(r.return_value) AS return_value
+      FROM sales_order so
+      JOIN delivery d ON d.sales_order_id = so.sales_order_id
+      JOIN returns r ON r.delivery_id = d.delivery_id
+      WHERE so.active_flag
+        AND d.active_flag
+        AND r.active_flag
+        AND d.delivery_result = 'delivered'
+      GROUP BY so.company_name, so.sales_channel
+      ORDER BY return_value DESC, client_name, so.sales_channel
+      LIMIT 5000;
+    key_columns: [client_name, sales_channel, return_count, return_value]
+    expected_row_count_range: [358, 358]
+    notes: |
+      TC-216. "After successful delivery" = delivery_result 'Delivered', which
+      separates genuine customer returns from RTOs.
+
+  # ─── Stock reconciliation ───────────────────────────────────────────────
+  - id: "wms3pl-s3-013"
+    tier: S3
+    tenant: wms3pl
+    question: "Which posted stock adjustments fail reconciliation, meaning the adjustment quantity differs from its linked inventory transaction's quantity, or that transaction's after quantity differs from the current on-hand quantity of the transaction's inventory record?"
+    original_question: "Which posted stock adjustments fail end-to-end reconciliation across adjustment quantity, transaction quantity, transaction after quantity, and current inventory on-hand quantity?"
+    correction_note: |
+      Ambiguous-both-ok: gold is correct. Alternative (sa.quantity_after,
+      sa.inventory_id) is not named by the question and sa.inventory_id never
+      equals it.inventory_id here (1488 rows vs gold 1449). Question reworded to
+      spell out the chain gold checks; SQL unchanged, 1449 rows.
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      SELECT sa.adjustment_no,
+             sa.adjustment_quantity,
+             it.transaction_qty,
+             it.after_qty,
+             im.on_hand_qty
+      FROM stock_adjustment sa
+      JOIN inventory_transaction it ON it.transaction_id = sa.inventory_transaction_id
+      JOIN inventory_master im ON im.inventory_id = it.inventory_id
+      WHERE sa.active_flag
+        AND sa.adjustment_status = 'posted'
+        AND (sa.adjustment_quantity <> it.transaction_qty OR it.after_qty <> im.on_hand_qty)
+      ORDER BY sa.adjustment_no
+      LIMIT 5000;
+    key_columns: [adjustment_no, adjustment_quantity, transaction_qty, on_hand_qty]
+    expected_row_count_range: [1449, 1449]
+    notes: "TC-227. The adjustment mirror of TC-149."
+
+  - id: "wms3pl-s3-014"
+    tier: S3
+    tenant: wms3pl
+    question: "By warehouse id, compare total accepted quantity on all active GRNs (any status) with the net stock adjustment quantity (signed sum over all active adjustments, any status, that are linked to an inventory transaction)."
+    original_question: "Compare inbound accepted quantity with subsequent stock adjustment quantity by warehouse id."
+    correction_note: |
+      Ambiguous-both-ok: GRN status scope (all vs posted/closed only) and
+      adjustment aggregation (net vs ABS, status scope) were unstated. Gold sums
+      accepted_qty over every active GRN status and adjustment_quantity (signed)
+      over every active adjustment with a linked transaction. Question reworded
+      to say so; SQL unchanged, 7 rows.
+    evidence: >-
+      Rows are soft-deleted: every table carries active_flag, and only rows with
+      active_flag true are live. Restrict to active_flag rows even when the question
+      does not say so.
+    ground_truth_sql: |
+      WITH grn_agg AS (
+        SELECT warehouse_id,
+               SUM(accepted_qty) AS accepted_qty
+        FROM grn
+        WHERE active_flag
+        GROUP BY warehouse_id
+      ),
+      adj_agg AS (
+        SELECT sa.warehouse_id,
+               SUM(sa.adjustment_quantity) AS adjustment_quantity,
+               SUM(it.transaction_qty) AS transaction_qty
+        FROM stock_adjustment sa
+        JOIN inventory_transaction it ON it.transaction_id = sa.inventory_transaction_id
+        WHERE sa.active_flag
+        GROUP BY sa.warehouse_id
+      )
+      SELECT g.warehouse_id,
+             g.accepted_qty,
+             a.transaction_qty,
+             a.adjustment_quantity
+      FROM grn_agg g
+      JOIN adj_agg a ON a.warehouse_id = g.warehouse_id
+      ORDER BY g.warehouse_id;
+    key_columns: [warehouse_id, accepted_qty, adjustment_quantity]
+    expected_row_count_range: [7, 7]
+    notes: |
+      TC-244. Two independent facts per warehouse, so both are aggregated before
+      joining — the workbook's GRN -> ledger -> adjustment chain would otherwise
+      multiply accepted_qty by the adjustment count.
+
+  # ─── Client-level cross-surface ─────────────────────────────────────────
+  - id: "wms3pl-s3-015"
+    tier: S3
+    tenant: wms3pl
+    question: "For each active client, compare expected monthly orders with total allocated storage area and mapped warehouse storage capacity."
+    ground_truth_sql: |
+      SELECT cm.company_name AS client_name,
+             SUM(cwc.expected_monthly_orders) AS expected_monthly_orders,
+             SUM(cwc.allocated_storage_sqft) AS allocated_storage_sqft,
+             SUM(wm.storage_capacity_units) AS mapped_storage_capacity_units
+      FROM company_master cm
+      JOIN company_warehouse_config cwc ON cwc.company_id = cm.company_id
+      JOIN warehouse_master wm ON wm.warehouse_id = cwc.warehouse_id
+      WHERE cm.status = 'active'
+        AND cm.active_flag
+        AND cwc.active_flag
+        AND wm.active_flag
+        AND cwc.mapping_status = 'active'
+      GROUP BY cm.company_name
+      ORDER BY expected_monthly_orders DESC, client_name;
+    original_sql: |
+      SELECT cm.company_name AS client_name,
+             SUM(cwc.expected_monthly_orders) AS expected_monthly_orders,
+             SUM(cwc.allocated_storage_sqft) AS allocated_storage_sqft,
+             SUM(wm.storage_capacity_units) AS mapped_storage_capacity_units
+      FROM company_master cm
+      JOIN company_warehouse_config cwc ON cwc.company_id = cm.company_id
+      JOIN warehouse_master wm ON wm.warehouse_id = cwc.warehouse_id
+      WHERE cm.active_flag
+        AND cwc.active_flag
+        AND wm.active_flag
+        AND cwc.mapping_status = 'active'
+      GROUP BY cm.company_name
+      ORDER BY expected_monthly_orders DESC, client_name;
+    correction_note: |
+      Active rule: "active client" = company_master.status 'active' AND
+      active_flag. Original only checked active_flag, so 6 onboarding
+      clients leaked in. 95 -> 89 rows (89 active clients; the operator and
+      suspended clients have no active mapping rows).
+    key_columns: [client_name, expected_monthly_orders, allocated_storage_sqft]
+    expected_row_count_range: [89, 89]
+    notes: |
+      TC-229. The mapping row is the grain, so SUM over warehouse capacity is
+      intentional here — it is "capacity of the warehouses this client is mapped
+      to", one warehouse row per mapping.
+
+  - id: "wms3pl-s3-016"
+    tier: S3
+    tenant: wms3pl
+    question: "Show active inventory value by client and product category."
+    ground_truth_sql: |
+      SELECT cm.company_name AS client_name,
+             pm.category,
+             SUM(im.inventory_value) AS inventory_value
+      FROM inventory_master im
+      JOIN company_master cm ON cm.company_id = im.company_id
+      JOIN sku_master sm ON sm.sku_code = im.sku_code
+      JOIN product_master pm ON pm.product_id = sm.product_id
+      WHERE im.active_flag
+        AND cm.active_flag
+        AND pm.active_flag
+      GROUP BY cm.company_name, pm.category
+      ORDER BY inventory_value DESC, client_name, pm.category
+      LIMIT 5000;
+    key_columns: [client_name, category, inventory_value]
+    expected_row_count_range: [95, 95]
+    notes: |
+      TC-230. TWO-HOP, so physically four tables — the sku_master bridge is
+      required to reach category. Filed as S3 per the workbook's scoping.
+
+  - id: "wms3pl-s3-017"
+    tier: S3
+    tenant: wms3pl
+    question: "Rank active clients by return value as a percentage of inventory value."
+    original_question: "Which active clients have the highest return value relative to inventory value?"
+    ground_truth_sql: |
+      WITH inv AS (
+        SELECT company_id,
+               SUM(inventory_value) AS inventory_value
+        FROM inventory_master
+        WHERE active_flag
+        GROUP BY company_id
+      ),
+      ret AS (
+        SELECT company_id,
+               SUM(return_value) AS return_value
+        FROM returns
+        WHERE active_flag
+        GROUP BY company_id
+      )
+      SELECT cm.company_name AS client_name,
+             i.inventory_value,
+             r.return_value,
+             r.return_value / NULLIF(i.inventory_value, 0) * 100 AS return_to_inventory_pct
+      FROM company_master cm
+      JOIN inv i ON i.company_id = cm.company_id
+      JOIN ret r ON r.company_id = cm.company_id
+      WHERE cm.status = 'active'
+        AND cm.active_flag
+      ORDER BY return_to_inventory_pct DESC, client_name;
+    original_sql: |
+      WITH inv AS (
+        SELECT company_id,
+               SUM(inventory_value) AS inventory_value
+        FROM inventory_master
+        WHERE active_flag
+        GROUP BY company_id
+      ),
+      ret AS (
+        SELECT company_id,
+               SUM(return_value) AS return_value
+        FROM returns
+        WHERE active_flag
+        GROUP BY company_id
+      )
+      SELECT cm.company_name AS client_name,
+             i.inventory_value,
+             r.return_value,
+             r.return_value / NULLIF(i.inventory_value, 0) * 100 AS return_to_inventory_pct
+      FROM company_master cm
+      JOIN inv i ON i.company_id = cm.company_id
+      JOIN ret r ON r.company_id = cm.company_id
+      WHERE cm.active_flag
+      ORDER BY return_to_inventory_pct DESC, client_name;
+    correction_note: |
+      Active rule: "active client" = company_master.status 'active' AND
+      active_flag; original leaked onboarding/suspended clients. 83 -> 79 rows.
+      Question reworded: "highest" had no top-N, gold ranks all active clients
+      that have both inventory and returns.
+    key_columns: [client_name, inventory_value, return_value, return_to_inventory_pct]
+    expected_row_count_range: [79, 79]
+    notes: |
+      TC-240. Textbook two-fact fan-out: joining stock rows to return rows for the
+      same client multiplies both sums. Each side is aggregated to company_id in a
+      CTE first.
+
