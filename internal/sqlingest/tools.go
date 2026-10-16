@@ -141,16 +141,29 @@ type Tools struct {
 	Store *store.Store
 }
 
+// includedTables returns the tables marked included in rag.tables, by name.
+func includedTables(ctx context.Context, st *store.Store) (map[string]store.Table, error) {
+	all, err := st.Tables(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]store.Table{}
+	for _, tb := range all {
+		if tb.Included {
+			m[tb.Name] = tb
+		}
+	}
+	return m, nil
+}
+
 func (t *Tools) scope(ctx context.Context) (map[string]store.TableInfo, error) {
-	all, err := t.Store.Tables(ctx)
+	tables, err := includedTables(ctx, t.Store)
 	if err != nil {
 		return nil, err
 	}
 	m := map[string]store.TableInfo{}
-	for _, tb := range all {
-		if tb.Included {
-			m[tb.Name] = tb.Info
-		}
+	for n, tb := range tables {
+		m[n] = tb.Info
 	}
 	if len(m) == 0 {
 		return nil, errors.New("no included tables: run introspection at /review/tables first")
@@ -172,11 +185,6 @@ type tableArgs struct {
 	Table string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables, e.g. public.orders"`
 }
 
-type sampleArgs struct {
-	Table string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables"`
-	Limit int    `json:"limit" jsonschema:"number of rows, 1 to 20"`
-}
-
 type columnArgs struct {
 	Table  string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables"`
 	Column string `json:"column" jsonschema:"column name"`
@@ -186,19 +194,11 @@ type sqlArgs struct {
 	SQL string `json:"sql" jsonschema:"one read-only SELECT or WITH query; schema-qualify tables"`
 }
 
-type glossaryArgs struct {
-	Scope string `json:"scope" jsonschema:"table (public.orders) or table.column (public.orders.stat_cd); a table also returns its columns' entries"`
-}
-
 type askArgs struct {
 	Table    string `json:"table" jsonschema:"schema-qualified table name as returned by list_tables"`
 	Column   string `json:"column" jsonschema:"column name, or empty for a question about the whole table"`
 	Question string `json:"question" jsonschema:"one specific question for a human who knows the data"`
 	Guess    string `json:"guess" jsonschema:"your best guess at the answer"`
-}
-
-type glossaryResult struct {
-	Entries []store.GlossaryEntry `json:"entries"`
 }
 
 type askResult struct {
@@ -223,46 +223,61 @@ type columnProfile struct {
 	TopValues []store.Value `json:"top_values"`
 }
 
+// listColumns is how many column names a list_tables summary shows.
+const listColumns = 8
+
+// summary is a table's list_tables line: description (doc, else comment), row estimate, first column names.
+func summary(tb store.Table) string {
+	desc := tb.Info.Comment
+	if tb.Doc != nil && tb.Doc.Description != "" {
+		desc = tb.Doc.Description
+	}
+	cols := make([]string, 0, listColumns+1)
+	for _, c := range tb.Info.Columns[:min(len(tb.Info.Columns), listColumns)] {
+		cols = append(cols, c.Name)
+	}
+	if n := len(tb.Info.Columns) - listColumns; n > 0 {
+		cols = append(cols, fmt.Sprintf("... (+%d more)", n))
+	}
+	s := fmt.Sprintf("~%d rows; columns: %s", tb.Info.RowEstimate, strings.Join(cols, ", "))
+	if desc != "" {
+		s = trunc(desc) + "; " + s
+	}
+	return s
+}
+
 func (t *Tools) listTables(ctx agent.Context, _ noArgs) (tableList, error) {
-	scope, err := t.scope(ctx)
+	tables, err := includedTables(ctx, t.Store)
 	if err != nil {
 		return tableList{}, err
 	}
 	out := tableList{Tables: []tableSummary{}}
-	for _, name := range slices.Sorted(maps.Keys(scope)) {
-		info := scope[name]
-		cols := make([]string, len(info.Columns))
-		for i, c := range info.Columns {
-			cols[i] = c.Name
-		}
-		s := fmt.Sprintf("~%d rows; columns: %s", info.RowEstimate, strings.Join(cols, ", "))
-		if info.Comment != "" {
-			s = info.Comment + "; " + s
-		}
-		out.Tables = append(out.Tables, tableSummary{Name: name, Summary: s})
+	for _, name := range slices.Sorted(maps.Keys(tables)) {
+		out.Tables = append(out.Tables, tableSummary{Name: name, Summary: summary(tables[name])})
 	}
 	return out, nil
 }
 
-func (t *Tools) describeTable(ctx agent.Context, a tableArgs) (store.TableInfo, error) {
-	scope, err := t.scope(ctx)
-	if err != nil {
-		return store.TableInfo{}, err
-	}
-	return lookup(scope, a.Table)
+type schemaText struct {
+	Schema string `json:"schema"`
 }
 
-func (t *Tools) sampleRows(ctx agent.Context, a sampleArgs) (store.Rows, error) {
-	scope, err := t.scope(ctx)
+// describeTable returns tableContext text: compact schema, sample rows and glossary entries.
+func (t *Tools) describeTable(ctx agent.Context, a tableArgs) (schemaText, error) {
+	tables, err := includedTables(ctx, t.Store)
 	if err != nil {
-		return store.Rows{}, err
+		return schemaText{}, err
 	}
-	info, err := lookup(scope, a.Table)
-	if err != nil {
-		return store.Rows{}, err
+	scope := map[string]store.TableInfo{}
+	for n, tb := range tables {
+		scope[n] = tb.Info
 	}
-	limit := min(max(a.Limit, 1), maxRows)
-	return runReadOnly(ctx, t.Src, scope, fmt.Sprintf("SELECT * FROM %s LIMIT %d", pgx.Identifier{info.Schema, info.Table}.Sanitize(), limit))
+	if _, err := lookup(scope, a.Table); err != nil {
+		return schemaText{}, err
+	}
+	tb := tables[a.Table]
+	s, err := tableContext(ctx, t.Store, tb.Info, tb.Doc)
+	return schemaText{s}, err
 }
 
 func (t *Tools) columnProfile(ctx agent.Context, a columnArgs) (columnProfile, error) {
@@ -317,14 +332,6 @@ func (t *Tools) Query(ctx context.Context, sql string) (store.Rows, error) {
 	return runReadOnly(ctx, t.Src, scope, sql)
 }
 
-func (t *Tools) getGlossary(ctx agent.Context, a glossaryArgs) (glossaryResult, error) {
-	e, err := t.Store.Glossary(ctx, a.Scope)
-	if e == nil {
-		e = []store.GlossaryEntry{}
-	}
-	return glossaryResult{Entries: e}, err
-}
-
 // askHuman records a question on the table's doc for the review page; it does not block.
 func (t *Tools) askHuman(ctx agent.Context, a askArgs) (askResult, error) {
 	scope, err := t.scope(ctx)
@@ -345,12 +352,6 @@ func (t *Tools) askHuman(ctx agent.Context, a askArgs) (askResult, error) {
 		return askResult{}, err
 	}
 	return askResult{Status: "recorded; a human will answer it in review, continue with your best guess marked (unconfirmed)"}, nil
-}
-
-// AskHuman returns the ask_human tool, kept out of All so chat agents do not file review questions.
-func (t *Tools) AskHuman() (tool.Tool, error) {
-	return functiontool.New(functiontool.Config{Name: "ask_human",
-		Description: "Records a question for a human reviewer about something the data does not settle (meaning of a code, unit or currency, an implicit relationship, the table's purpose). Does not wait for the answer."}, t.askHuman)
 }
 
 type searchArgs struct {
@@ -392,85 +393,61 @@ func (t *Tools) searchKnowledge(ctx agent.Context, a searchArgs) (searchResult, 
 	}
 	out := searchResult{Hits: make([]searchHit, len(hits))}
 	for i, h := range hits {
-		delete(h.Metadata, "embed_model")
+		for _, k := range []string{"embed_model", "chunk", "tables"} { // not needed to answer; keeps sql, table, column, value, heading
+			delete(h.Metadata, k)
+		}
+		if r := []rune(h.Content); h.Kind == "doc_chunk" && len(r) > maxChunk {
+			h.Content = string(r[:maxChunk-1]) + "…"
+		}
 		out.Hits[i] = searchHit{Kind: h.Kind, Source: h.Source, Content: h.Content, Distance: h.Distance, Metadata: h.Metadata}
 	}
 	return out, nil
 }
 
-// Search returns the search_knowledge tool, kept out of All so the pipeline agents are unchanged.
-func (t *Tools) Search() (tool.Tool, error) {
-	return functiontool.New(functiontool.Config{Name: "search_knowledge",
-		Description: "Semantic search over the knowledge base: table and column descriptions, coded values with their meanings, " +
-			"approved question→SQL examples (metadata.sql) and document chunks (source = file or URL, metadata.heading). " +
-			"Lower distance = closer match."}, t.searchKnowledge)
-}
+// ponytail: fixed rune cut on document chunks; raise it (or cut at a sentence) if answers miss chunk tails.
+const maxChunk = 1500
 
-// All returns the read-only tools: list_tables, describe_table, sample_rows, column_profile, run_sql, get_glossary.
-func (t *Tools) All() ([]tool.Tool, error) {
-	var errs []error
-	mk := func(tl tool.Tool, err error) tool.Tool {
-		errs = append(errs, err)
-		return tl
+// Select returns the named tools, in order. Available: list_tables, describe_table, column_profile, run_sql,
+// search_knowledge, ask_human. Each agent gets only what its role needs (every declaration is billed per call).
+func (t *Tools) Select(names ...string) ([]tool.Tool, error) {
+	all := map[string]func() (tool.Tool, error){
+		"list_tables": func() (tool.Tool, error) {
+			return functiontool.New(functiontool.Config{Name: "list_tables",
+				Description: "Lists the source tables you may use: description, row estimate and first column names. Call describe_table only on the tables you will query."}, t.listTables)
+		},
+		"describe_table": func() (tool.Tool, error) {
+			return functiontool.New(functiontool.Config{Name: "describe_table",
+				Description: "Compact schema of one table: columns with types, primary/foreign keys, coded values of low-cardinality columns and descriptions, plus sample rows and glossary entries (human answers; treat as facts)."}, t.describeTable)
+		},
+		"column_profile": func() (tool.Tool, error) {
+			return functiontool.New(functiontool.Config{Name: "column_profile",
+				Description: "Exact profile of one column: row count, non-null count, distinct count, min/max (if orderable) and the 10 most frequent values."}, t.columnProfile)
+		},
+		"run_sql": func() (tool.Tool, error) {
+			return functiontool.New(functiontool.Config{Name: "run_sql",
+				Description: "Runs one read-only SELECT/WITH query (5s timeout, at most 20 rows returned) and returns the rows, or the Postgres error with detail, hint and position so you can fix the query."}, t.runSQL)
+		},
+		"search_knowledge": func() (tool.Tool, error) {
+			return functiontool.New(functiontool.Config{Name: "search_knowledge",
+				Description: "Semantic search over the knowledge base: table and column descriptions, coded values with their meanings, " +
+					"approved question→SQL examples (metadata.sql) and document chunks (source = file or URL, metadata.heading). " +
+					"Lower distance = closer match."}, t.searchKnowledge)
+		},
+		"ask_human": func() (tool.Tool, error) {
+			return functiontool.New(functiontool.Config{Name: "ask_human",
+				Description: "Records a question for a human reviewer about something the data does not settle (meaning of a code, unit or currency, an implicit relationship, the table's purpose). Does not wait for the answer."}, t.askHuman)
+		},
 	}
-	tools := []tool.Tool{
-		mk(functiontool.New(functiontool.Config{Name: "list_tables",
-			Description: "Lists the source tables you may use, each with row estimate, columns and comment."}, t.listTables)),
-		mk(functiontool.New(functiontool.Config{Name: "describe_table",
-			Description: "Full introspection of one table: column types, nullability, defaults, comments, primary/foreign keys, sample rows, and every distinct value (with counts) of low-cardinality columns."}, t.describeTable)),
-		mk(functiontool.New(functiontool.Config{Name: "sample_rows",
-			Description: "Returns up to 20 rows of a table; values are in Postgres text form, null = NULL."}, t.sampleRows)),
-		mk(functiontool.New(functiontool.Config{Name: "column_profile",
-			Description: "Exact profile of one column: row count, non-null count, distinct count, min/max (if orderable) and the 10 most frequent values."}, t.columnProfile)),
-		mk(functiontool.New(functiontool.Config{Name: "run_sql",
-			Description: "Runs one read-only SELECT/WITH query (5s timeout, at most 20 rows returned) and returns the rows, or the Postgres error with detail, hint and position so you can fix the query."}, t.runSQL)),
-		mk(functiontool.New(functiontool.Config{Name: "get_glossary",
-			Description: "Human answers to earlier questions about a table or column (term = the question, meaning = the answer). Treat them as facts."}, t.getGlossary)),
-	}
-	return tools, errors.Join(errs...)
-}
-
-type schemaText struct {
-	Schema string `json:"schema"`
-}
-
-// describeTableText is describe_table for the chat assistant: the compact renderTable text, no samples.
-func (t *Tools) describeTableText(ctx agent.Context, a tableArgs) (schemaText, error) {
-	scope, err := t.scope(ctx)
-	if err != nil {
-		return schemaText{}, err
-	}
-	info, err := lookup(scope, a.Table)
-	if err != nil {
-		return schemaText{}, err
-	}
-	tb, err := t.Store.Table(ctx, a.Table)
-	if err != nil {
-		return schemaText{}, err
-	}
-	return schemaText{renderTable(info, tb.Doc)}, nil
-}
-
-// Chat returns the chat assistant's tools: All with a compact describe_table, plus search_knowledge.
-// Tool names match All so traces and prompts stay stable.
-func (t *Tools) Chat() ([]tool.Tool, error) {
-	tools, err := t.All()
-	if err != nil {
-		return nil, err
-	}
-	describe, err := functiontool.New(functiontool.Config{Name: "describe_table",
-		Description: "Compact schema of one table: columns with types, primary/foreign keys, coded values of low-cardinality columns, and descriptions."}, t.describeTableText)
-	if err != nil {
-		return nil, err
-	}
-	search, err := t.Search()
-	if err != nil {
-		return nil, err
-	}
-	for i, tl := range tools {
-		if tl.Name() == "describe_table" {
-			tools[i] = describe
+	out := make([]tool.Tool, len(names))
+	for i, n := range names {
+		mk, ok := all[n]
+		if !ok {
+			return nil, fmt.Errorf("unknown tool %q", n)
+		}
+		var err error
+		if out[i], err = mk(); err != nil {
+			return nil, err
 		}
 	}
-	return append(tools, search), nil
+	return out, nil
 }

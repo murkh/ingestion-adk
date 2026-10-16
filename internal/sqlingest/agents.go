@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -29,14 +31,14 @@ const outputKey = "output"
 // No curly braces in instructions: ADK treats them as state placeholders.
 const explorerInstruction = `You answer questions about a PostgreSQL source database using your tools.
 Ground every statement in tool results: list_tables to see what exists, describe_table for columns, keys,
-comments and low-cardinality values, sample_rows and column_profile for data, run_sql to test queries.
+comments, low-cardinality values, sample rows and glossary, column_profile for data, run_sql to test queries.
 Never guess the meaning of codes, units or relationships; if the data does not settle it, say so.
 Only included tables are available; if a tool refuses a table, tell the user it is excluded or unknown.
 When run_sql returns an error, fix the query and retry.`
 
 // NewExplorer is a chat agent over the source-DB tools, for exercising them from the ADK web UI.
 func NewExplorer(llm model.LLM, t *Tools) (agent.Agent, error) {
-	tools, err := t.All()
+	tools, err := t.Select("list_tables", "describe_table", "column_profile", "run_sql")
 	if err != nil {
 		return nil, err
 	}
@@ -55,12 +57,13 @@ database (through read-only SQL) and its ingested documents (policies, procedure
 1. Always call search_knowledge with the user's question first. Hits are table and column descriptions, coded
    values with their meanings, approved question→SQL examples (kind qa_pair, SQL in metadata.sql) and document
    chunks (kind doc_chunk). Search again with other wording or a kind filter if the hits are not relevant.
-2. Questions about data (counts, totals, lists, statuses, dates):
+2. Questions about data (counts, totals, lists, statuses, dates), in this order:
    - If a qa_pair hit asks the same or nearly the same question, start from its SQL and adapt it.
-   - Use column and value hits to pick the right columns and code values; check unclear codes with
-     get_glossary and columns with describe_table. Never guess what a code or unit means.
-   - Run the query with run_sql. It returns at most 20 rows, so aggregate in SQL (count, sum, group by)
-     rather than counting rows yourself. If it errors, fix the query and retry.
+   - If the hits name the table(s) and the columns and code values you need, call run_sql directly.
+   - Call describe_table only for exact column names, types, code values or glossary answers the hits do not
+     give. Call list_tables only if search_knowledge found no relevant table. Never guess what a code or unit means.
+   - run_sql returns at most 20 rows, so aggregate in SQL (count, sum, group by) rather than counting rows
+     yourself. If it errors, fix the query and retry.
    - Answer with the result in plain words, then show the SQL you ran.
 3. Questions about policies or procedures: answer from doc_chunk hits only, and cite each source and heading used.
 4. If a question needs both, use both.
@@ -69,11 +72,7 @@ database (through read-only SQL) and its ingested documents (policies, procedure
 
 // NewAssistant is the user-facing chat agent: knowledge search plus the read-only source-DB tools.
 func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
-	tools, err := t.All()
-	if err != nil {
-		return nil, err
-	}
-	search, err := t.Search()
+	tools, err := t.Select("search_knowledge", "list_tables", "describe_table", "column_profile", "run_sql")
 	if err != nil {
 		return nil, err
 	}
@@ -82,32 +81,34 @@ func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Description: "Answers user questions from the database (via SQL) and the ingested documents.",
 		Model:       llm,
 		Instruction: assistantInstruction,
-		Tools:       append(tools, search),
+		Tools:       tools,
 	})
 }
 
-// The only placeholder is the table, from session state; everything else comes through tools.
+// The only placeholder is the table, from session state; its schema, samples and glossary come in the user message.
 const describerInstruction = `You document one table of a PostgreSQL source database for a text-to-SQL system.
 Table to describe: {table?}
 If no table is named above, ask the user which table to describe.
 
-Work in this order. Do not write the final answer until steps 1 to 4 are done.
-1. Call get_glossary with the table name. It holds human answers to earlier questions: treat them as
-   facts, use them in your descriptions, and never ask again about anything they settle.
-2. Call describe_table, and list_tables to see the other tables.
-3. Probe with run_sql. For every column that looks like a reference to another table (names like x_id,
+The user message gives the table's schema (columns, types, keys, coded values, comments), sample rows, glossary
+entries and a list of the other tables. Glossary entries are human answers to earlier questions: treat them as
+facts, use them in your descriptions, and never ask again about anything they settle.
+
+Work in this order. Do not write the final answer until steps 1 and 2 are done.
+1. Probe with run_sql. For every column that looks like a reference to another table (names like x_id,
    cust_id, ref_...) but has no declared foreign key, count how many of its distinct values match the
    other table's key, e.g. SELECT count(DISTINCT o.cust_id), count(DISTINCT c.id) FROM public.orders o
-   LEFT JOIN public.customers c ON c.id = o.cust_id. Use column_profile or sample_rows for unclear columns.
-4. Call ask_human, once per open point, for every point that the glossary, comments and data do not
+   LEFT JOIN public.customers c ON c.id = o.cust_id. Use column_profile only for columns whose meaning the
+   given values and samples leave unclear.
+2. Call ask_human, once per open point, for every point that the glossary, comments and data do not
    settle. You must ask about each of these unless the glossary or a comment answers it:
    - every coded column (short codes or small integers) whose value meanings are not documented;
    - every amount or quantity without a documented unit or currency;
-   - every implicit relationship you inferred in step 3;
+   - every implicit relationship you inferred in step 1;
    - every cryptic column name you cannot expand with certainty;
    - the table's purpose, if it looks like staging, import, audit or temporary data.
    Put your best guess in the guess field. A clear name such as email or created_at needs no question.
-5. Finish by calling submit_doc. description: 2 to 4 sentences on the table's purpose, what one row is,
+3. Finish by calling submit_doc. description: 2 to 4 sentences on the table's purpose, what one row is,
    and its relationships. One column entry per column: one or two sentences on meaning, unit and code
    meanings. Use glossary answers as facts; mark anything still unanswered as (unconfirmed).
    No tables, lists or process notes.`
@@ -123,8 +124,14 @@ type submitResult struct {
 
 // submitTool ends the run with its arguments, as JSON under outputKey, as the agent's output.
 // Used instead of OutputSchema: with response_format set, the LLM answered without calling any tool.
-func submitTool[T any](name, desc string) (tool.Tool, error) {
+// A non-nil check runs first; its error goes back to the agent and the run continues, so it can fix and resubmit.
+func submitTool[T any](name, desc string, check func(context.Context, T) error) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{Name: name, Description: desc}, func(ctx agent.Context, a T) (submitResult, error) {
+		if check != nil {
+			if err := check(ctx, a); err != nil {
+				return submitResult{}, err
+			}
+		}
 		b, err := json.Marshal(a)
 		if err != nil {
 			return submitResult{}, err
@@ -141,15 +148,11 @@ func submitTool[T any](name, desc string) (tool.Tool, error) {
 
 // NewDescriber documents one table (state key "table") and raises ambiguities through ask_human.
 func NewDescriber(llm model.LLM, t *Tools) (agent.Agent, error) {
-	tools, err := t.All()
+	tools, err := t.Select("column_profile", "run_sql", "ask_human")
 	if err != nil {
 		return nil, err
 	}
-	ask, err := t.AskHuman()
-	if err != nil {
-		return nil, err
-	}
-	submit, err := submitTool[docArgs]("submit_doc", "Submits the finished table documentation. Call it once, last, after exploring and asking questions.")
+	submit, err := submitTool[docArgs]("submit_doc", "Submits the finished table documentation. Call it once, last, after exploring and asking questions.", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -158,12 +161,13 @@ func NewDescriber(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Description: "Documents one source table and records questions for a human where the data is ambiguous.",
 		Model:       llm,
 		Instruction: describerInstruction,
-		Tools:       append(tools, ask, submit),
+		Tools:       append(tools, submit),
 	})
 }
 
 // Describe runs the describer on one table and stores its doc with status described. Questions from
-// the previous run are dropped first (answered ones are in the glossary, which the agent reads).
+// the previous run are dropped first (answered ones are in the glossary, which the prompt includes).
+// The prompt carries the table's schema, samples and glossary (no earlier doc) and the other tables' summaries.
 func Describe(ctx context.Context, describer agent.Agent, st *store.Store, table string) error {
 	t, err := st.Table(ctx, table)
 	if err != nil {
@@ -172,7 +176,22 @@ func Describe(ctx context.Context, describer agent.Agent, st *store.Store, table
 	if err := st.ResetQuestions(ctx, table); err != nil {
 		return err
 	}
-	out, err := run(ctx, describer, "describe", table, map[string]any{"table": table}, "Describe the table "+table+".")
+	schema, err := tableContext(ctx, st, t.Info, nil)
+	if err != nil {
+		return err
+	}
+	others, err := includedTables(ctx, st)
+	if err != nil {
+		return err
+	}
+	var list []string
+	for _, n := range slices.Sorted(maps.Keys(others)) {
+		if n != table {
+			list = append(list, n+": "+summary(others[n]))
+		}
+	}
+	msg := fmt.Sprintf("Describe the table %s.\n\n<table>\n%s\n</table>\n\n<other_tables>\n%s\n</other_tables>", table, schema, strings.Join(list, "\n"))
+	out, err := run(ctx, describer, "describe", table, map[string]any{"table": table}, msg)
 	if err != nil {
 		return err
 	}

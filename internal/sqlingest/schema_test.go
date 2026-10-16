@@ -80,4 +80,17 @@ func TestRenderTable(t *testing.T) {
 	if got := renderTable(info, nil); !strings.HasPrefix(got, "wms.orders (~2100 rows) — db comment\n") {
 		t.Errorf("no doc: header falls back to comment, got %q", strings.SplitN(got, "\n", 2)[0])
 	}
+
+	var cols []store.Column
+	for i := range 10 {
+		cols = append(cols, store.Column{Name: fmt.Sprint("c", i)})
+	}
+	tb := store.Table{Info: store.TableInfo{Comment: "db comment", RowEstimate: 7, Columns: cols}, Doc: doc}
+	if got, want := summary(tb), "Customer orders.; ~7 rows; columns: c0, c1, c2, c3, c4, c5, c6, c7, ... (+2 more)"; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+	tb.Doc, tb.Info.Columns = nil, cols[:2]
+	if got, want := summary(tb), "db comment; ~7 rows; columns: c0, c1"; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
 }

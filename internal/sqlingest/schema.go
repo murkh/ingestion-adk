@@ -250,6 +250,37 @@ func renderTable(info store.TableInfo, doc *store.TableDoc) string {
 	return b.String()
 }
 
+// tableContext is the table text describe_table returns and pipeline prompts embed: renderTable, the
+// introspected sample rows (pipe-separated, NULL for null) and the table's glossary entries.
+func tableContext(ctx context.Context, st *store.Store, info store.TableInfo, doc *store.TableDoc) (string, error) {
+	gl, err := st.Glossary(ctx, info.Name())
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString(renderTable(info, doc))
+	if s := info.Samples; len(s.Rows) > 0 {
+		b.WriteString("\nSample rows (" + strings.Join(s.Columns, " | ") + "):")
+		for _, r := range s.Rows {
+			cells := make([]string, len(r))
+			for i, v := range r {
+				cells[i] = "NULL"
+				if v != nil {
+					cells[i] = trunc(*v)
+				}
+			}
+			b.WriteString("\n" + strings.Join(cells, " | "))
+		}
+	}
+	if len(gl) > 0 {
+		b.WriteString("\nGlossary (human answers, facts):")
+		for _, e := range gl {
+			fmt.Fprintf(&b, "\n- %s: %s -> %s", e.Scope, e.Term, e.Meaning)
+		}
+	}
+	return b.String(), nil
+}
+
 // trunc cuts s to maxText runes, marking the cut with "…".
 func trunc(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
