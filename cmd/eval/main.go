@@ -16,11 +16,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/goccy/go-yaml"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model/openaimodel"
@@ -33,8 +35,20 @@ import (
 )
 
 type turn struct {
-	Question    string `json:"question"`
-	ExpectedSQL string `json:"expected_sql"` // empty = not scored (document questions)
+	Question    string   `json:"question"`
+	ExpectedSQL string   `json:"expected_sql"` // empty = not scored (document questions)
+	KeyColumns  []string `json:"key_columns"`  // gold columns scored; empty = all
+}
+
+// yamlFile is the wms3pl/*.yaml query format (evidence, notes and row-count ranges are not used).
+type yamlFile struct {
+	Queries []struct {
+		ID             string   `yaml:"id"`
+		Tier           string   `yaml:"tier"`
+		Question       string   `yaml:"question"`
+		GroundTruthSQL string   `yaml:"ground_truth_sql"`
+		KeyColumns     []string `yaml:"key_columns"`
+	} `yaml:"queries"`
 }
 
 type evalCase struct {
@@ -49,7 +63,7 @@ func (c evalCase) turns() []turn {
 	if len(c.Turns) > 0 {
 		return c.Turns
 	}
-	return []turn{{c.Question, c.ExpectedSQL}}
+	return []turn{{c.Question, c.ExpectedSQL, nil}}
 }
 
 type result struct {
@@ -64,14 +78,23 @@ type result struct {
 	Tools      []string `json:"tools"`
 	SQLErrors  int      `json:"sql_errors"`
 	SQL        string   `json:"sql"`
-	Pass       *bool    `json:"pass"` // nil = not scored
+	SQLSource  string   `json:"sql_source"` // "answer" (shown in the final answer) or "run_sql" (last successful call)
+	Pass       *bool    `json:"pass"` // nil = not scored; true = F1 1
+	EX         bool     `json:"ex"`   // exact match on every gold column
+	F1         float64  `json:"f1"`
+	Precision  float64  `json:"precision"`
+	Recall     float64  `json:"recall"`
+	ColF1      float64  `json:"col_f1"`
+	PredRows   int      `json:"pred_rows"`
+	GoldRows   int      `json:"gold_rows"`
+	AgentError string   `json:"agent_error,omitempty"` // the agent run failed (model/tool-call error), not wrong SQL
 	Reason     string   `json:"reason,omitempty"`
 	Secs       float64  `json:"secs"`
 	Answer     string   `json:"answer"`
 }
 
 func main() {
-	questions := flag.String("q", "eval/questions.jsonl", "questions file")
+	questions := flag.String("q", "eval/questions.jsonl", "questions file glob (.jsonl or .yaml)")
 	label := flag.String("label", "run", "name of this run (output file prefix)")
 	only := flag.String("only", "", "run only the case with this id")
 	flag.Parse()
@@ -119,6 +142,9 @@ func main() {
 			if want[t.ExpectedSQL], err = tools.Query(ctx, t.ExpectedSQL); err != nil {
 				log.Fatalf("%s: expected_sql: %v", c.ID, err)
 			}
+			if _, err := keyIdx(want[t.ExpectedSQL], t.KeyColumns); err != nil {
+				log.Fatalf("%s: %v", c.ID, err)
+			}
 		}
 	}
 
@@ -143,30 +169,42 @@ func main() {
 			res := runTurn(ctx, r, c.ID, t.Question)
 			res.ID, res.Turn, res.Tags = c.ID, i+1, c.Tags
 			if t.ExpectedSQL != "" {
-				pass := false
+				gold := want[t.ExpectedSQL]
+				res.GoldRows = len(gold.Rows)
 				switch got, err := tools.Query(ctx, res.SQL); {
 				case res.SQL == "":
 					res.Reason = addReason(res.Reason, "no successful run_sql")
 				case err != nil:
 					res.Reason = addReason(res.Reason, "rerun: "+err.Error())
-				case !sameRows(got, want[t.ExpectedSQL]):
-					res.Reason = addReason(res.Reason, "rows differ")
 				default:
-					pass = true
+					s := score(got, gold, t.KeyColumns)
+					res.PredRows, res.EX, res.ColF1 = len(got.Rows), s.EX, s.ColF1
+					res.F1, res.Precision, res.Recall = s.F1, s.Precision, s.Recall
+					if s.F1 < 1 {
+						res.Reason = addReason(res.Reason, s.reason(res.PredRows, res.GoldRows))
+					}
 				}
+				pass := res.F1 == 1
 				res.Pass = &pass
 			}
 			if err := enc.Encode(res); err != nil {
 				log.Fatal(err)
 			}
 			results = append(results, res)
-			fmt.Printf("%-24s t%d %-5s tok=%-6d model=%d tools=%v %.1fs %s\n", c.ID, res.Turn, verdict(res.Pass),
-				res.PromptTok+res.OutTok, res.ModelCalls, res.Tools, res.Secs, res.Reason)
+			why := res.Reason
+			if res.AgentError != "" {
+				why = addReason("agent: "+res.AgentError, why)
+			}
+			fmt.Printf("%-24s t%d %-5s f1=%.2f col_f1=%.2f rows=%d/%d tok=%-6d model=%d tools=%v %.1fs %s\n", c.ID, res.Turn,
+				verdict(res), res.F1, res.ColF1, res.PredRows, res.GoldRows, res.PromptTok+res.OutTok, res.ModelCalls, res.Tools,
+				res.Secs, why)
 		}
 	}
 	summarize(results)
 	fmt.Println("→", outPath)
 }
+
+var answerSQL = regexp.MustCompile("(?is)```sql\\s*\\n(.*?)```")
 
 // runTurn sends one user message in the case's session (one session per case) and collects usage from the events.
 func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result {
@@ -174,10 +212,11 @@ func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result 
 	defer cancel()
 	res := result{Question: q, Tools: []string{}}
 	sqlByCall := map[string]string{}
+	final := false
 	start := time.Now()
 	for ev, err := range r.Run(ctx, "eval", sessionID, genai.NewContentFromText(q, genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
-			res.Reason = "agent: " + err.Error()
+			res.AgentError = err.Error()
 			break
 		}
 		if u := ev.UsageMetadata; u != nil {
@@ -202,53 +241,245 @@ func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result 
 				} else {
 					res.SQL = sqlByCall[p.FunctionResponse.ID]
 				}
-			case p.Text != "" && !p.Thought && ev.Content.Role == genai.RoleModel:
-				res.Answer = p.Text
+			// Only the agent's final response is the answer; text beside tool calls is intermediate.
+			case p.Text != "" && !p.Thought && ev.Content.Role == genai.RoleModel && ev.IsFinalResponse():
+				res.Answer, final = p.Text, true
 			}
 		}
+	}
+	if !final && res.AgentError == "" {
+		res.AgentError = "no final response"
+	}
+	// The scored SQL is the one the final answer presents (first ```sql block), so helper queries run after
+	// it (e.g. a COUNT for a truncated preview) don't replace it; else the last successful run_sql.
+	res.SQLSource = "run_sql"
+	if m := answerSQL.FindStringSubmatch(res.Answer); m != nil {
+		res.SQL, res.SQLSource = strings.TrimSpace(m[1]), "answer"
 	}
 	res.Secs = time.Since(start).Seconds()
 	return res
 }
 
-// sameRows reports whether pred answers gold: equal row counts, and every gold column's values (as a
-// multiset, numbers rounded to 2 decimals) equal some pred column's. Extra or reordered pred columns pass.
-// ponytail: columns are compared independently (row pairing ignored); tighten if false passes show up.
-func sameRows(pred, gold store.Rows) bool {
-	if len(pred.Rows) != len(gold.Rows) || pred.Truncated != gold.Truncated {
-		return false
-	}
-	predCols := make([]string, len(pred.Columns))
-	for i := range pred.Columns {
-		predCols[i] = column(pred, i)
-	}
-	for i := range gold.Columns {
-		if !slices.Contains(predCols, column(gold, i)) {
-			return false
-		}
-	}
-	return true
+type scores struct {
+	F1, Precision, Recall float64  // row-level, on gold's key columns
+	ColF1                 float64  // mean per-key-column value F1: partial credit when rows or a column are off
+	EX                    bool     // exact match on every gold column
+	Missing               []string // key columns with no pred column sharing at least half their values
 }
 
-// column returns column i's normalized values, sorted and joined.
-func column(r store.Rows, i int) string {
-	vals := make([]string, len(r.Rows))
-	for j, row := range r.Rows {
-		switch v := row[i]; {
-		case v == nil:
-			vals[j] = "\x00NULL"
-		default:
-			vals[j] = *v
-			if f, err := strconv.ParseFloat(*v, 64); err == nil {
-				vals[j] = strconv.FormatFloat(f, 'f', 2, 64)
+// score compares pred to gold. Rows are multisets of normalized tuples (numbers rounded to 2 decimals).
+// Each gold column is matched to a pred column by name, else by identical values, else by most shared
+// values, so renamed, reordered or extra pred columns don't cost anything.
+func score(pred, gold store.Rows, keys []string) scores {
+	if len(pred.Rows) == 0 && len(gold.Rows) == 0 {
+		return scores{F1: 1, Precision: 1, Recall: 1, ColF1: 1, EX: true}
+	}
+	if len(pred.Rows) == 0 || len(gold.Rows) == 0 || len(pred.Columns) == 0 {
+		return scores{}
+	}
+	var s scores
+	keyCols, _ := keyIdx(gold, keys) // checked when gold was loaded
+	var gi, pi []int
+	var colF1 []float64
+	for _, g := range keyCols {
+		p := matchColumn(pred, gold, g)
+		goldVals := column(gold, g)
+		f := multisetF1(column(pred, p), goldVals)
+		if f < 0.5 && !strings.EqualFold(pred.Columns[p], gold.Columns[g]) {
+			if goldVals[0] == goldVals[len(goldVals)-1] {
+				continue // one value in every gold row (e.g. the flag filtered on): implied, not required
 			}
+			s.Missing = append(s.Missing, gold.Columns[g])
+		}
+		gi, pi, colF1 = append(gi, g), append(pi, p), append(colF1, f)
+	}
+	for _, f := range colF1 {
+		s.ColF1 += f / float64(len(colF1))
+	}
+	if len(colF1) == 0 {
+		s.ColF1 = 1
+	}
+	s.F1, s.Precision, s.Recall = rowF1(pred, gold, pi, gi)
+	all, _ := keyIdx(gold, nil)
+	allPred := make([]int, len(all))
+	for k, g := range all {
+		allPred[k] = matchColumn(pred, gold, g)
+	}
+	ex, _, _ := rowF1(pred, gold, allPred, all)
+	s.EX = ex == 1
+	return s
+}
+
+// reason says why a non-perfect score fell short.
+func (s scores) reason(predRows, goldRows int) string {
+	var why []string
+	if predRows != goldRows {
+		why = append(why, fmt.Sprintf("row count %d vs %d", predRows, goldRows))
+	}
+	if len(s.Missing) > 0 {
+		why = append(why, fmt.Sprintf("missing key columns %v", s.Missing))
+	}
+	if len(why) == 0 {
+		why = append(why, "values differ")
+	}
+	return strings.Join(why, "; ")
+}
+
+// rowF1 matches pred rows (columns pi) against gold rows (columns gi) as multisets of tuples.
+func rowF1(pred, gold store.Rows, pi, gi []int) (f1, precision, recall float64) {
+	left := map[string]int{}
+	for _, row := range gold.Rows {
+		left[tuple(row, gi)]++
+	}
+	matched := 0
+	for _, row := range pred.Rows {
+		if t := tuple(row, pi); left[t] > 0 {
+			left[t]--
+			matched++
 		}
 	}
+	precision = float64(matched) / float64(len(pred.Rows))
+	recall = float64(matched) / float64(len(gold.Rows))
+	if matched > 0 {
+		f1 = 2 * precision * recall / (precision + recall)
+	}
+	return f1, precision, recall
+}
+
+// multisetF1 is the F1 of two sorted value multisets.
+func multisetF1(pred, gold []string) float64 {
+	n := shared(pred, gold)
+	if n == 0 {
+		return 0
+	}
+	return 2 * float64(n) / float64(len(pred)+len(gold))
+}
+
+// keyIdx returns the indexes of keys in r's columns (case-insensitive), or every column when keys is empty.
+func keyIdx(r store.Rows, keys []string) ([]int, error) {
+	if len(keys) == 0 {
+		idx := make([]int, len(r.Columns))
+		for i := range idx {
+			idx[i] = i
+		}
+		return idx, nil
+	}
+	idx := make([]int, len(keys))
+	for k, key := range keys {
+		i := slices.IndexFunc(r.Columns, func(c string) bool { return strings.EqualFold(c, key) })
+		if i < 0 {
+			return nil, fmt.Errorf("key column %q not in expected_sql columns %v", key, r.Columns)
+		}
+		idx[k] = i
+	}
+	return idx, nil
+}
+
+// matchColumn returns the pred column for gold column g: same name, else identical values, else most shared values.
+func matchColumn(pred, gold store.Rows, g int) int {
+	if i := slices.IndexFunc(pred.Columns, func(c string) bool { return strings.EqualFold(c, gold.Columns[g]) }); i >= 0 {
+		return i
+	}
+	want := column(gold, g)
+	best, bestN := 0, -1
+	for i := range pred.Columns {
+		got := column(pred, i)
+		if strings.Join(got, "\x1f") == strings.Join(want, "\x1f") {
+			return i
+		}
+		if n := shared(got, want); n > bestN {
+			best, bestN = i, n
+		}
+	}
+	return best
+}
+
+// shared counts values common to two sorted multisets.
+func shared(a, b []string) int {
+	n := 0
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch strings.Compare(a[i], b[j]) {
+		case 0:
+			n, i, j = n+1, i+1, j+1
+		case -1:
+			i++
+		default:
+			j++
+		}
+	}
+	return n
+}
+
+// column returns column i's normalized values, sorted.
+func column(r store.Rows, i int) []string {
+	vals := make([]string, len(r.Rows))
+	for j, row := range r.Rows {
+		vals[j] = norm(row[i])
+	}
 	slices.Sort(vals)
+	return vals
+}
+
+// tuple returns the normalized values of row at idx, joined.
+func tuple(row []*string, idx []int) string {
+	vals := make([]string, len(idx))
+	for k, i := range idx {
+		vals[k] = norm(row[i])
+	}
 	return strings.Join(vals, "\x1f")
 }
 
-func loadCases(path, only string) ([]evalCase, error) {
+func norm(v *string) string {
+	if v == nil {
+		return "\x00NULL"
+	}
+	if f, err := strconv.ParseFloat(*v, 64); err == nil {
+		return strconv.FormatFloat(f, 'f', 2, 64)
+	}
+	return *v
+}
+
+// loadCases reads every file matching pattern: .yaml (wms3pl format) or JSONL.
+func loadCases(pattern, only string) ([]evalCase, error) {
+	paths, err := filepath.Glob(pattern)
+	if err != nil {
+		return nil, err
+	}
+	var cases []evalCase
+	for _, path := range paths {
+		got, err := loadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range got {
+			if only == "" || c.ID == only {
+				cases = append(cases, c)
+			}
+		}
+	}
+	if len(cases) == 0 {
+		return nil, fmt.Errorf("no cases in %s (only=%q)", pattern, only)
+	}
+	return cases, nil
+}
+
+func loadFile(path string) ([]evalCase, error) {
+	if ext := filepath.Ext(path); ext == ".yaml" || ext == ".yml" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var y yamlFile
+		if err := yaml.Unmarshal(b, &y); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		cases := make([]evalCase, len(y.Queries))
+		for i, q := range y.Queries {
+			cases[i] = evalCase{ID: q.ID, Tags: []string{q.Tier},
+				Turns: []turn{{q.Question, strings.TrimSpace(q.GroundTruthSQL), q.KeyColumns}}}
+		}
+		return cases, nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -265,12 +496,7 @@ func loadCases(path, only string) ([]evalCase, error) {
 		if err := json.Unmarshal([]byte(line), &c); err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, n, err)
 		}
-		if only == "" || c.ID == only {
-			cases = append(cases, c)
-		}
-	}
-	if len(cases) == 0 {
-		return nil, fmt.Errorf("no cases in %s (only=%q)", path, only)
+		cases = append(cases, c)
 	}
 	return cases, sc.Err()
 }
@@ -279,8 +505,12 @@ func summarize(rs []result) {
 	var tok, tools, models, secs []float64
 	var cached int32
 	fired := map[string]int{}
-	pass, scored := map[string]int{}, map[string]int{}
+	var promptTok, outTok int32
+	pass, ex, agentErr, scored := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
+	f1, colF1 := map[string]float64{}, map[string]float64{}
 	for _, r := range rs {
+		promptTok += r.PromptTok
+		outTok += r.OutTok
 		tok = append(tok, float64(r.PromptTok+r.OutTok))
 		tools = append(tools, float64(len(r.Tools)))
 		models = append(models, float64(r.ModelCalls))
@@ -298,15 +528,26 @@ func summarize(rs []result) {
 		}
 		for _, tag := range append([]string{"all"}, r.Tags...) {
 			scored[tag]++
+			f1[tag] += r.F1
+			colF1[tag] += r.ColF1
 			if *r.Pass {
 				pass[tag]++
 			}
+			if r.EX {
+				ex[tag]++
+			}
+			if r.AgentError != "" {
+				agentErr[tag]++
+			}
 		}
 	}
-	fmt.Printf("\nturns=%d  median: tokens=%.0f tool_calls=%.0f model_calls=%.0f latency=%.1fs  cached_tokens=%d\n",
-		len(rs), median(tok), median(tools), median(models), median(secs), cached)
+	fmt.Printf("\nturns=%d  median: tokens=%.0f tool_calls=%.0f model_calls=%.0f latency=%.1fs\n",
+		len(rs), median(tok), median(tools), median(models), median(secs))
+	fmt.Printf("total tokens: prompt=%d (cached %d) output=%d\n", promptTok, cached, outTok)
 	for _, tag := range slices.Sorted(maps.Keys(scored)) {
-		fmt.Printf("pass %-12s %d/%d (%.0f%%)\n", tag, pass[tag], scored[tag], 100*float64(pass[tag])/float64(scored[tag]))
+		n := float64(scored[tag])
+		fmt.Printf("%-4s n=%-3d pass=%d (%.0f%%) ex=%d (%.0f%%) mean_f1=%.3f mean_col_f1=%.3f agent_errors=%d\n", tag, scored[tag],
+			pass[tag], 100*float64(pass[tag])/n, ex[tag], 100*float64(ex[tag])/n, f1[tag]/n, colF1[tag]/n, agentErr[tag])
 	}
 	for _, t := range slices.Sorted(maps.Keys(fired)) {
 		fmt.Printf("fires %-16s %.0f%% of turns\n", t, 100*float64(fired[t])/float64(len(rs)))
@@ -324,8 +565,10 @@ func median(xs []float64) float64 {
 	return xs[len(xs)/2]
 }
 
-func verdict(p *bool) string {
-	switch {
+func verdict(r result) string {
+	switch p := r.Pass; {
+	case r.AgentError != "":
+		return "ERR"
 	case p == nil:
 		return "-"
 	case *p:

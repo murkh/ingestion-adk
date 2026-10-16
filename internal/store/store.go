@@ -260,6 +260,7 @@ type Rows struct {
 	Columns   []string    `json:"columns"`
 	Rows      [][]*string `json:"rows"`
 	Truncated bool        `json:"truncated,omitempty"`
+	TotalRows int         `json:"total_rows,omitempty"` // full result size, set when a query result is truncated
 }
 
 // TableDoc is a table's documentation (rag.tables.doc): the describer's output plus the questions it

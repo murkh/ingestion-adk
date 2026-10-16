@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
 
 	"ingestion-adk/internal/store"
 )
@@ -22,6 +24,38 @@ func TestCheckSelect(t *testing.T) {
 		if _, err := checkSelect(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestPreviewLimit(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"SELECT a FROM t LIMIT 20":            true,
+		"SELECT a FROM t\nlimit 20 ;\n":       true,
+		"SELECT a FROM t ORDER BY a LIMIT 5":  false,
+		"SELECT a FROM t LIMIT 200":           false,
+		"SELECT * FROM (SELECT a LIMIT 20) q": false,
+	} {
+		if got := previewLimit.MatchString(sql); got != want {
+			t.Errorf("%q: previewLimit = %v, want %v", sql, got, want)
+		}
+	}
+}
+
+func TestTextToolCalls(t *testing.T) {
+	resp := &model.LLMResponse{Content: genai.NewContentFromText("Let me look.\n<function=run_sql>\n<parameter=sql>\nSELECT 1\n</parameter>\n</function>\n<function=search_knowledge> <parameter=query> x </parameter> <parameter=k> 5 </parameter> </function>", genai.RoleModel)}
+	out, _ := textToolCalls(nil, resp, nil)
+	if out == nil || len(out.Content.Parts) != 3 || out.Content.Parts[0].Text != "Let me look." {
+		t.Fatalf("textToolCalls = %+v", out)
+	}
+	sql, search := out.Content.Parts[1].FunctionCall, out.Content.Parts[2].FunctionCall
+	if sql.Name != "run_sql" || sql.Args["sql"] != "SELECT 1" || sql.ID == "" {
+		t.Errorf("run_sql call = %+v", sql)
+	}
+	if search.Name != "search_knowledge" || search.Args["query"] != "x" || search.Args["k"] != float64(5) {
+		t.Errorf("search call = %+v", search)
+	}
+	if out, _ := textToolCalls(nil, &model.LLMResponse{Content: genai.NewContentFromText("plain answer", genai.RoleModel)}, nil); out != nil {
+		t.Errorf("plain text rewritten: %+v", out)
 	}
 }
 
@@ -83,7 +117,7 @@ func TestSourceDB(t *testing.T) {
 		t.Errorf("good query: %v", err)
 	}
 	rows, err := runReadOnly(ctx, src, scope, "SELECT g, g * 2 AS d FROM generate_series(1, 30) g")
-	if err != nil || len(rows.Rows) != maxRows || !rows.Truncated || len(rows.Columns) != 2 {
+	if err != nil || len(rows.Rows) != maxRows || !rows.Truncated || rows.TotalRows != 30 || len(rows.Columns) != 2 {
 		t.Errorf("truncation: %+v, %v", rows, err)
 	}
 	if _, err := runReadOnly(ctx, src, scope, "SELECT nope FROM "+tbl); err == nil || !strings.Contains(err.Error(), "at character 8") {

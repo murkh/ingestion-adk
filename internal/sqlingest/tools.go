@@ -39,8 +39,12 @@ func checkSelect(sql string) (string, error) {
 
 // readOnly runs fn in a read-only source transaction with a 5s statement timeout.
 func readOnly(ctx context.Context, src *pgxpool.Pool, fn func(pgx.Tx) error) error {
+	return readOnlyTimeout(ctx, src, "5s", fn)
+}
+
+func readOnlyTimeout(ctx context.Context, src *pgxpool.Pool, timeout string, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, src, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
+		if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '"+timeout+"'"); err != nil {
 			return err
 		}
 		return fn(tx)
@@ -52,14 +56,22 @@ func readOnly(ctx context.Context, src *pgxpool.Pool, fn func(pgx.Tx) error) err
 // ponytail: scope is a relevance filter, not a security boundary (functions like query_to_xml can
 // reach other tables); the read-only role + read-only transaction are the boundary.
 func runReadOnly(ctx context.Context, src *pgxpool.Pool, scope map[string]store.TableInfo, sql string) (store.Rows, error) {
+	return runQuery(ctx, src, scope, sql, maxRows, "5s")
+}
+
+// runQuery is runReadOnly with a row limit (-1 = every row) and statement timeout.
+func runQuery(ctx context.Context, src *pgxpool.Pool, scope map[string]store.TableInfo, sql string, limit int, timeout string) (store.Rows, error) {
 	sql, err := checkSelect(sql)
 	if err != nil {
 		return store.Rows{}, err
 	}
-	wrapped := wrapPrefix + sql + fmt.Sprintf("\n) q LIMIT %d", maxRows+1)
+	wrapped := wrapPrefix + sql + "\n) q"
+	if limit >= 0 {
+		wrapped += fmt.Sprintf(" LIMIT %d", limit+1)
+	}
 	offset := len(explainPrefix) + len(wrapPrefix)
 	var out store.Rows
-	err = readOnly(ctx, src, func(tx pgx.Tx) error {
+	err = readOnlyTimeout(ctx, src, timeout, func(tx pgx.Tx) error {
 		rels, err := planRelations(ctx, tx, wrapped)
 		if err != nil {
 			return err
@@ -79,8 +91,11 @@ func runReadOnly(ctx context.Context, src *pgxpool.Pool, scope map[string]store.
 		if err != nil {
 			return err
 		}
-		out, err = collect(rows, maxRows)
-		return err
+		if out, err = collect(rows, limit); err != nil || !out.Truncated {
+			return err
+		}
+		// The agent sees a preview; give it the full size so it neither counts rows nor runs a helper COUNT.
+		return tx.QueryRow(ctx, "SELECT count(*) FROM (\n"+sql+"\n) q").Scan(&out.TotalRows)
 	})
 	return out, pgDetail(err, offset)
 }
@@ -315,7 +330,13 @@ func (t *Tools) columnProfile(ctx agent.Context, a columnArgs) (columnProfile, e
 	return p, err
 }
 
+// previewLimit matches a trailing LIMIT equal to the preview cap: the agent copying the cap into its query.
+var previewLimit = regexp.MustCompile(fmt.Sprintf(`(?i)\bLIMIT\s+%d\s*;?\s*$`, maxRows))
+
 func (t *Tools) runSQL(ctx agent.Context, a sqlArgs) (store.Rows, error) {
+	if previewLimit.MatchString(a.SQL) {
+		return store.Rows{}, fmt.Errorf("remove LIMIT %[1]d: the %[1]d-row preview cap is applied for you, and the SQL you show must return the full answer. If the user asked for exactly %[1]d rows, write FETCH FIRST %[1]d ROWS ONLY", maxRows)
+	}
 	scope, err := t.scope(ctx)
 	if err != nil {
 		return store.Rows{}, err
@@ -323,13 +344,14 @@ func (t *Tools) runSQL(ctx agent.Context, a sqlArgs) (store.Rows, error) {
 	return runReadOnly(ctx, t.Src, scope, a.SQL)
 }
 
-// Query runs sql like the run_sql tool does, for callers outside an agent (the eval harness).
+// Query runs sql like the run_sql tool does but returns every row (60s timeout), for callers outside
+// an agent (the eval harness compares full result sets).
 func (t *Tools) Query(ctx context.Context, sql string) (store.Rows, error) {
 	scope, err := t.scope(ctx)
 	if err != nil {
 		return store.Rows{}, err
 	}
-	return runReadOnly(ctx, t.Src, scope, sql)
+	return runQuery(ctx, t.Src, scope, sql, -1, "60s")
 }
 
 // askHuman records a question on the table's doc for the review page; it does not block.
@@ -425,7 +447,7 @@ func (t *Tools) Select(names ...string) ([]tool.Tool, error) {
 		},
 		"run_sql": func() (tool.Tool, error) {
 			return functiontool.New(functiontool.Config{Name: "run_sql",
-				Description: "Runs one read-only SELECT/WITH query (5s timeout, at most 20 rows returned) and returns the rows, or the Postgres error with detail, hint and position so you can fix the query."}, t.runSQL)
+				Description: "Runs one read-only SELECT/WITH query (5s timeout) and returns a preview of at most 20 rows (when there are more: truncated: true and total_rows, the full result size), or the Postgres error with detail, hint and position so you can fix the query. The preview cap is applied for you: do not add LIMIT unless the user asked for a number of rows."}, t.runSQL)
 		},
 		"search_knowledge": func() (tool.Tool, error) {
 			return functiontool.New(functiontool.Config{Name: "search_knowledge",

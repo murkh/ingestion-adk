@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 
 	"ingestion-adk/internal/store"
@@ -20,20 +21,60 @@ func rows(cols []string, vals ...[]string) store.Rows {
 	return r
 }
 
-func TestSameRows(t *testing.T) {
+func TestAnswerSQL(t *testing.T) {
+	ans := "There are 6339 rows.\n\n```sql\nSELECT a FROM t\n```\n\nTotal:\n```SQL\nSELECT count(*) FROM t\n```"
+	if m := answerSQL.FindStringSubmatch(ans); m == nil || m[1] != "SELECT a FROM t\n" {
+		t.Errorf("answerSQL = %q, want first block", m)
+	}
+	if answerSQL.MatchString("no code here") {
+		t.Error("answerSQL matched an answer without a sql block")
+	}
+}
+
+func TestScore(t *testing.T) {
 	gold := rows([]string{"wh", "n"}, []string{"A", "3"}, []string{"B", "5"}, []string{"B", "NULL"})
 	for name, c := range map[string]struct {
 		pred store.Rows
-		want bool
+		keys []string
+		f1   float64
 	}{
-		"reordered rows, columns and names": {rows([]string{"cnt", "warehouse"}, []string{"5", "B"}, []string{"NULL", "B"}, []string{"3", "A"}), true},
-		"extra column, numeric format":      {rows([]string{"id", "wh", "n"}, []string{"1", "A", "3.00"}, []string{"2", "B", "5"}, []string{"3", "B", "NULL"}), true},
-		"duplicate counted":                 {rows([]string{"wh", "n"}, []string{"A", "3"}, []string{"A", "5"}, []string{"B", "NULL"}), false},
-		"missing row":                       {rows([]string{"wh", "n"}, []string{"A", "3"}, []string{"B", "5"}), false},
-		"wrong value":                       {rows([]string{"wh", "n"}, []string{"A", "4"}, []string{"B", "5"}, []string{"B", "NULL"}), false},
+		"reordered rows, columns and names": {rows([]string{"cnt", "warehouse"}, []string{"5", "B"}, []string{"NULL", "B"}, []string{"3", "A"}), nil, 1},
+		"extra column, numeric format":      {rows([]string{"id", "wh", "n"}, []string{"1", "A", "3.00"}, []string{"2", "B", "5"}, []string{"3", "B", "NULL"}), nil, 1},
+		"duplicate counted":                 {rows([]string{"wh", "n"}, []string{"A", "3"}, []string{"A", "5"}, []string{"B", "NULL"}), nil, 2.0 / 3},
+		"missing row":                       {rows([]string{"wh", "n"}, []string{"A", "3"}, []string{"B", "5"}), nil, 0.8},
+		"wrong value":                       {rows([]string{"wh", "n"}, []string{"A", "4"}, []string{"B", "5"}, []string{"B", "NULL"}), nil, 2.0 / 3},
+		"wrong value outside key columns":   {rows([]string{"wh", "n"}, []string{"A", "4"}, []string{"B", "5"}, []string{"B", "NULL"}), []string{"wh"}, 1},
+		"empty pred":                        {rows([]string{"wh", "n"}), nil, 0},
 	} {
-		if got := sameRows(c.pred, gold); got != c.want {
-			t.Errorf("%s: sameRows = %v, want %v", name, got, c.want)
+		if s := score(c.pred, gold, c.keys); math.Abs(s.F1-c.f1) > 1e-9 {
+			t.Errorf("%s: f1 = %v, want %v", name, s.F1, c.f1)
 		}
+	}
+	if s := score(rows([]string{"a"}), rows([]string{"a"}), nil); s.F1 != 1 || !s.EX {
+		t.Errorf("both empty: %+v, want f1 1 and ex", s)
+	}
+
+	// Key-column F1 1 but a non-key column wrong: pass, not EX.
+	if s := score(rows([]string{"wh", "n"}, []string{"A", "4"}, []string{"B", "5"}, []string{"B", "NULL"}), gold, []string{"wh"}); s.EX || s.F1 != 1 {
+		t.Errorf("non-key value wrong: %+v, want f1 1 and not ex", s)
+	}
+	// Right rows, key column "n" absent: row F1 0, column F1 gives half credit, reason names the column.
+	s := score(rows([]string{"wh", "code"}, []string{"A", "x"}, []string{"B", "y"}, []string{"B", "z"}), gold, nil)
+	if s.F1 != 0 || math.Abs(s.ColF1-0.5) > 1e-9 || len(s.Missing) != 1 || s.Missing[0] != "n" {
+		t.Errorf("missing column: %+v", s)
+	}
+	if got, want := s.reason(3, 3), "missing key columns [n]"; got != want {
+		t.Errorf("reason = %q, want %q", got, want)
+	}
+	// A constant gold column (the flag filtered on) may be left out.
+	flagged := rows([]string{"wh", "fragile"}, []string{"A", "t"}, []string{"B", "t"})
+	if s := score(rows([]string{"wh"}, []string{"B"}, []string{"A"}), flagged, nil); s.F1 != 1 || len(s.Missing) != 0 || s.EX {
+		t.Errorf("constant column omitted: %+v, want f1 1, nothing missing, not ex", s)
+	}
+	if got, want := (scores{}).reason(2, 3), "row count 2 vs 3"; got != want {
+		t.Errorf("reason = %q, want %q", got, want)
+	}
+	if _, err := keyIdx(gold, []string{"missing"}); err == nil {
+		t.Error("keyIdx: want error for a key column gold lacks")
 	}
 }

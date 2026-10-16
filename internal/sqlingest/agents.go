@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -62,9 +64,15 @@ database (through read-only SQL) and its ingested documents (policies, procedure
    - If the hits name the table(s) and the columns and code values you need, call run_sql directly.
    - Call describe_table only for exact column names, types, code values or glossary answers the hits do not
      give. Call list_tables only if search_knowledge found no relevant table. Never guess what a code or unit means.
-   - run_sql returns at most 20 rows, so aggregate in SQL (count, sum, group by) rather than counting rows
-     yourself. If it errors, fix the query and retry.
-   - Answer with the result in plain words, then show the SQL you ran.
+   - run_sql shows you a preview of at most 20 rows, so aggregate in SQL (count, sum, group by) rather than
+     counting rows yourself. If it errors, fix the query and retry.
+   - Never write LIMIT unless the user asked for a number of rows ("top 5"): the SQL you show is the full
+     answer to a list question, and the preview cap is applied for you. A truncated result carries
+     total_rows: report that number, without running another query for it.
+   - "Which", "list" and "show" questions want the rows, not a count: select identifying columns plus every
+     column the question mentions. A question in several parts ("how many X, and how many of those Y") is
+     answered by one query that returns every part.
+   - Answer with the result in plain words, then show the SQL that answers the question in a markdown sql code block.
 3. Questions about policies or procedures: answer from doc_chunk hits only, and cite each source and heading used.
 4. If a question needs both, use both.
 5. If neither the data nor the documents settle the question, say so plainly. Never invent numbers, codes,
@@ -77,12 +85,84 @@ func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
 		return nil, err
 	}
 	return llmagent.New(llmagent.Config{
-		Name:        "assistant",
-		Description: "Answers user questions from the database (via SQL) and the ingested documents.",
-		Model:       llm,
-		Instruction: assistantInstruction,
-		Tools:       tools,
+		Name:                  "assistant",
+		Description:           "Answers user questions from the database (via SQL) and the ingested documents.",
+		Model:                 llm,
+		Instruction:           assistantInstruction,
+		Tools:                 tools,
+		AfterModelCallbacks:   []llmagent.AfterModelCallback{textToolCalls},
+		OnModelErrorCallbacks: []llmagent.OnModelErrorCallback{retryBadArgs(llm)},
 	})
+}
+
+// Some models (Qwen through Bedrock) sometimes write a tool call as text instead of a tool_calls entry:
+// <function=name> <parameter=key> value </parameter> ... </function>
+var (
+	textCall  = regexp.MustCompile(`(?s)<function=([\w-]+)>(.*?)</function>`)
+	textParam = regexp.MustCompile(`(?s)<parameter=([\w-]+)>(.*?)</parameter>`)
+)
+
+// textToolCalls is an AfterModelCallback that turns text-form tool calls into function calls, so the agent
+// runs the tool instead of ending the turn with the call as its answer. Text before the first call is kept.
+func textToolCalls(_ agent.Context, resp *model.LLMResponse, err error) (*model.LLMResponse, error) {
+	if err != nil || resp == nil || resp.Content == nil {
+		return nil, nil
+	}
+	var text strings.Builder
+	for _, p := range resp.Content.Parts {
+		if p.FunctionCall != nil {
+			return nil, nil
+		}
+		if !p.Thought {
+			text.WriteString(p.Text)
+		}
+	}
+	s := text.String()
+	loc := textCall.FindAllStringSubmatchIndex(s, -1)
+	if loc == nil {
+		return nil, nil
+	}
+	var parts []*genai.Part
+	if pre := strings.TrimSpace(s[:loc[0][0]]); pre != "" {
+		parts = append(parts, genai.NewPartFromText(pre))
+	}
+	for _, m := range loc {
+		args := map[string]any{}
+		for _, p := range textParam.FindAllStringSubmatch(s[m[4]:m[5]], -1) {
+			v := strings.TrimSpace(p[2])
+			var typed any // numbers and booleans keep their type; anything else is a string
+			if json.Unmarshal([]byte(v), &typed) == nil && typed != nil {
+				if _, isObj := typed.(map[string]any); !isObj {
+					args[p[1]] = typed
+					continue
+				}
+			}
+			args[p[1]] = v
+		}
+		parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "call_" + uuid.NewString(), Name: s[m[2]:m[3]], Args: args}})
+	}
+	out := *resp
+	out.Content = &genai.Content{Role: resp.Content.Role, Parts: parts}
+	return &out, nil
+}
+
+// retryBadArgs is an OnModelErrorCallback: when the model's tool-call arguments are not valid JSON, it calls
+// the model once more with the same request (the malformed output is sampling noise, not a request problem).
+// ponytail: matches the error text because the adapter's sentinel error is in an internal package.
+func retryBadArgs(llm model.LLM) llmagent.OnModelErrorCallback {
+	return func(ctx agent.Context, req *model.LLMRequest, err error) (*model.LLMResponse, error) {
+		if !strings.Contains(err.Error(), "parse function call args") {
+			return nil, nil
+		}
+		var last *model.LLMResponse
+		for resp, err := range llm.GenerateContent(ctx, req, false) {
+			if err != nil {
+				return nil, err
+			}
+			last = resp
+		}
+		return last, nil
+	}
 }
 
 // The only placeholder is the table, from session state; its schema, samples and glossary come in the user message.
