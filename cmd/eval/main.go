@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-yaml"
@@ -101,6 +102,7 @@ func main() {
 	only := flag.String("only", "", "run only the case with this id")
 	check := flag.Bool("check", false, "only validate expected SQL (runs, key columns, rows > 0 and in range); no agent")
 	rescore := flag.String("rescore", "", "re-score an earlier run's .jsonl against the current expected SQL; no agent")
+	jobs := flag.Int("j", 4, "cases run concurrently (1 = sequential; use 1 when measuring latency)")
 	flag.Parse()
 	ctx := context.Background()
 	log.SetFlags(0)
@@ -188,55 +190,82 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var results []result
-	for _, c := range cases {
-		for i, t := range c.turns() {
-			var res result
-			if *rescore == "" {
-				res = runTurn(ctx, r, c.ID, t.Question)
-			} else if p, ok := prior[fmt.Sprintf("%s/%d", c.ID, i+1)]; ok {
-				// Same agent output, scored against the current expected SQL.
-				res = result{Question: p.Question, PromptTok: p.PromptTok, OutTok: p.OutTok, CachedTok: p.CachedTok,
-					ModelCalls: p.ModelCalls, Tools: p.Tools, SQLErrors: p.SQLErrors, SQL: p.SQL, SQLSource: p.SQLSource,
-					AgentError: p.AgentError, Secs: p.Secs, Answer: p.Answer}
-			} else {
-				continue
-			}
-			res.ID, res.Turn, res.Tags = c.ID, i+1, c.Tags
-			if t.ExpectedSQL != "" {
-				gold := want[t.ExpectedSQL]
-				res.GoldRows = len(gold.Rows)
-				switch got, err := tools.Query(ctx, res.SQL); {
-				case res.SQL == "":
-					res.Reason = addReason(res.Reason, "no successful run_sql")
-				case err != nil:
-					res.Reason = addReason(res.Reason, "rerun: "+err.Error())
-				default:
-					s := score(got, gold, t.KeyColumns)
-					res.PredRows, res.EX, res.ColF1 = len(got.Rows), s.EX, s.ColF1
-					res.F1, res.Precision, res.Recall = s.F1, s.Precision, s.Recall
-					if s.F1 < 1 {
-						res.Reason = addReason(res.Reason, s.reason(res.PredRows, res.GoldRows))
-					}
+	// Cases run concurrently (one session each); turns within a case stay sequential.
+	perCase := make([][]result, len(cases))
+	sem := make(chan struct{}, max(*jobs, 1))
+	var wg sync.WaitGroup
+	var mu sync.Mutex // serializes progress lines
+	for k, c := range cases {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			perCase[k] = runCase(ctx, r, tools, want, prior, *rescore != "", c)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, res := range perCase[k] {
+				why := res.Reason
+				if res.AgentError != "" {
+					why = addReason("agent: "+res.AgentError, why)
 				}
-				pass := res.F1 == 1
-				res.Pass = &pass
+				fmt.Printf("%-24s t%d %-5s f1=%.2f col_f1=%.2f rows=%d/%d tok=%-6d model=%d tools=%v %.1fs %s\n", res.ID, res.Turn,
+					verdict(res), res.F1, res.ColF1, res.PredRows, res.GoldRows, res.PromptTok+res.OutTok, res.ModelCalls, res.Tools,
+					res.Secs, why)
 			}
+		})
+	}
+	wg.Wait()
+	var results []result // case order, so the output file and summary are deterministic
+	for _, rs := range perCase {
+		for _, res := range rs {
 			if err := enc.Encode(res); err != nil {
 				log.Fatal(err)
 			}
 			results = append(results, res)
-			why := res.Reason
-			if res.AgentError != "" {
-				why = addReason("agent: "+res.AgentError, why)
-			}
-			fmt.Printf("%-24s t%d %-5s f1=%.2f col_f1=%.2f rows=%d/%d tok=%-6d model=%d tools=%v %.1fs %s\n", c.ID, res.Turn,
-				verdict(res), res.F1, res.ColF1, res.PredRows, res.GoldRows, res.PromptTok+res.OutTok, res.ModelCalls, res.Tools,
-				res.Secs, why)
 		}
 	}
 	summarize(results)
 	fmt.Println("→", outPath)
+}
+
+// runCase runs (or, with rescore, reloads from prior) each turn of c in order and scores it against want.
+func runCase(ctx context.Context, r *runner.Runner, tools *sqlingest.Tools, want map[string]store.Rows,
+	prior map[string]result, rescore bool, c evalCase) []result {
+	var out []result
+	for i, t := range c.turns() {
+		var res result
+		if !rescore {
+			res = runTurn(ctx, r, c.ID, t.Question)
+		} else if p, ok := prior[fmt.Sprintf("%s/%d", c.ID, i+1)]; ok {
+			// Same agent output, scored against the current expected SQL.
+			res = result{Question: p.Question, PromptTok: p.PromptTok, OutTok: p.OutTok, CachedTok: p.CachedTok,
+				ModelCalls: p.ModelCalls, Tools: p.Tools, SQLErrors: p.SQLErrors, SQL: p.SQL, SQLSource: p.SQLSource,
+				AgentError: p.AgentError, Secs: p.Secs, Answer: p.Answer}
+		} else {
+			continue
+		}
+		res.ID, res.Turn, res.Tags = c.ID, i+1, c.Tags
+		if t.ExpectedSQL != "" {
+			gold := want[t.ExpectedSQL]
+			res.GoldRows = len(gold.Rows)
+			switch got, err := tools.Query(ctx, res.SQL); {
+			case res.SQL == "":
+				res.Reason = addReason(res.Reason, "no successful run_sql")
+			case err != nil:
+				res.Reason = addReason(res.Reason, "rerun: "+err.Error())
+			default:
+				s := score(got, gold, t.KeyColumns)
+				res.PredRows, res.EX, res.ColF1 = len(got.Rows), s.EX, s.ColF1
+				res.F1, res.Precision, res.Recall = s.F1, s.Precision, s.Recall
+				if s.F1 < 1 {
+					res.Reason = addReason(res.Reason, s.reason(res.PredRows, res.GoldRows))
+				}
+			}
+			pass := res.F1 == 1
+			res.Pass = &pass
+		}
+		out = append(out, res)
+	}
+	return out
 }
 
 var answerSQL = regexp.MustCompile("(?is)```sql\\s*\\n(.*?)```")
