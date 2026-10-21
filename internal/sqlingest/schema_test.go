@@ -1,10 +1,15 @@
 package sqlingest
 
 import (
+	"context"
 	"fmt"
+	"iter"
 	"strings"
 	"testing"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
 	"ingestion-adk/internal/store"
@@ -92,5 +97,65 @@ func TestRenderTable(t *testing.T) {
 	tb.Doc, tb.Info.Columns = nil, cols[:2]
 	if got, want := summary(tb), "db comment; ~7 rows; columns: c0, c1"; got != want {
 		t.Errorf("summary = %q, want %q", got, want)
+	}
+}
+
+type mapState map[string]any
+
+func (m mapState) Get(k string) (any, error) {
+	if v, ok := m[k]; ok {
+		return v, nil
+	}
+	return nil, session.ErrStateKeyNotExist
+}
+func (m mapState) Set(k string, v any) error { m[k] = v; return nil }
+func (m mapState) All() iter.Seq2[string, any] {
+	return func(yield func(string, any) bool) {
+		for k, v := range m {
+			if !yield(k, v) {
+				return
+			}
+		}
+	}
+}
+
+type cardCtx struct {
+	agent.StrictContextMock
+	state mapState
+}
+
+func (*cardCtx) InvocationID() string        { return "inv1" }
+func (*cardCtx) UserContent() *genai.Content { return genai.NewContentFromText("q", genai.RoleUser) }
+func (c *cardCtx) State() session.State      { return c.state }
+
+func TestSeedContext(t *testing.T) {
+	user := func(s string) *genai.Content { return genai.NewContentFromText(s, genai.RoleUser) }
+	seed := func(card string, in []*genai.Content) (*model.LLMRequest, error) {
+		c := &cardCtx{agent.NewStrictContextMock(context.Background()), mapState{"temp:card:inv1": card}}
+		req := &model.LLMRequest{Contents: in}
+		_, err := (&Tools{}).seedContext(c, req)
+		return req, err
+	}
+
+	first, last := user("first"), user("last")
+	in := []*genai.Content{first, genai.NewContentFromText("reply", genai.RoleModel), last}
+	req, err := seed("CARD", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Contents[2]; len(got.Parts) != 2 || got.Parts[0].Text != "CARD" || got.Parts[1].Text != "last" {
+		t.Errorf("last user message = %+v", got.Parts)
+	}
+	if req.Contents[0] != first || in[2] != last || len(last.Parts) != 1 {
+		t.Error("input contents mutated or other messages replaced")
+	}
+
+	for name, card := range map[string]string{"empty card": ""} {
+		if req, _ := seed(card, []*genai.Content{user("q")}); len(req.Contents[0].Parts) != 1 {
+			t.Errorf("%s: contents changed", name)
+		}
+	}
+	if req, err := seed("CARD", []*genai.Content{genai.NewContentFromText("m", genai.RoleModel)}); err != nil || len(req.Contents[0].Parts) != 1 {
+		t.Errorf("no user text: err=%v contents=%+v", err, req.Contents)
 	}
 }

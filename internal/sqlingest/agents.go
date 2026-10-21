@@ -30,6 +30,11 @@ import (
 // outputKey is the session-state key every pipeline agent's submit tool writes its output to.
 const outputKey = "output"
 
+const (
+	failsKey       = "temp:submit_fails" // failed submit checks in this run
+	maxSubmitFails = 5
+)
+
 // No curly braces in instructions: ADK treats them as state placeholders.
 const explorerInstruction = `You answer questions about a PostgreSQL source database using your tools.
 Ground every statement in tool results: list_tables to see what exists, describe_table for columns, keys,
@@ -56,9 +61,10 @@ func NewExplorer(llm model.LLM, t *Tools) (agent.Agent, error) {
 const assistantInstruction = `You answer users' questions about a warehouse business from two sources: its PostgreSQL
 database (through read-only SQL) and its ingested documents (policies, procedures, manuals).
 
-1. Always call search_knowledge with the user's question first. Hits are table and column descriptions, coded
-   values with their meanings, approved question→SQL examples (kind qa_pair, SQL in metadata.sql) and document
-   chunks (kind doc_chunk). Search again with other wording or a kind filter if the hits are not relevant.
+1. The user's message may start with a <context> block: tables, approved question→SQL examples and document
+   chunks already retrieved for the question. Use it first. Call search_knowledge (hits are table and column
+   descriptions, coded values, qa_pair examples with SQL in metadata.sql, and doc_chunk chunks) only when there
+   is no context block or it lacks what you need; search again with other wording or a kind filter if needed.
 2. Questions about data (counts, totals, lists, statuses, dates), in this order:
    - If a qa_pair hit asks the same or nearly the same question, start from its SQL and adapt it.
    - If the hits name the table(s) and the columns and code values you need, call run_sql directly.
@@ -69,9 +75,17 @@ database (through read-only SQL) and its ingested documents (policies, procedure
    - Never write LIMIT unless the user asked for a number of rows ("top 5"): the SQL you show is the full
      answer to a list question, and the preview cap is applied for you. A truncated result carries
      total_rows: report that number, without running another query for it.
-   - "Which", "list" and "show" questions want the rows, not a count: select identifying columns plus every
+   - "Which", "list" and "show" questions want the rows, never a lone COUNT(*): select identifying columns plus every
      column the question mentions. A question in several parts ("how many X, and how many of those Y") is
      answered by one query that returns every part.
+   - active_flag is a soft-delete marker, not a status: filter active_flag = true on every table that has it. When
+     the question says "active", also require the row's own status column = 'active' (status, product_status,
+     warehouse_status, sku_status). Beyond that, never add status, date or type filters
+     the question did not name, and never invent status literals: take them from the context, describe_table or
+     column_profile. "Client", "tenant" and "owner" mean company_id/company_name, not customer_*.
+   - To attach product attributes (category, brand) to a row with sku_code, join through sku_master.product_id,
+     not product_master.sku_code. When mixing measures from different child tables (orders, shipments, returns,
+     inventory), aggregate each in its own CTE at the target grain, then join; never SUM across two one-to-many joins.
    - Answer with the result in plain words, then show the SQL that answers the question in a markdown sql code block.
 3. Questions about policies or procedures: answer from doc_chunk hits only, and cite each source and heading used.
 4. If a question needs both, use both.
@@ -90,6 +104,7 @@ func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Model:                 llm,
 		Instruction:           assistantInstruction,
 		Tools:                 tools,
+		BeforeModelCallbacks:  []llmagent.BeforeModelCallback{t.seedContext, pruneRequest},
 		AfterModelCallbacks:   []llmagent.AfterModelCallback{textToolCalls},
 		OnModelErrorCallbacks: []llmagent.OnModelErrorCallback{retryBadArgs(llm)},
 	})
@@ -209,6 +224,16 @@ func submitTool[T any](name, desc string, check func(context.Context, T) error) 
 	return functiontool.New(functiontool.Config{Name: name, Description: desc}, func(ctx agent.Context, a T) (submitResult, error) {
 		if check != nil {
 			if err := check(ctx, a); err != nil {
+				// A failed check goes back to the agent; after maxSubmitFails the run ends without output.
+				n, _ := ctx.State().Get(failsKey)
+				fails, _ := n.(int)
+				fails++
+				if err := ctx.State().Set(failsKey, fails); err != nil {
+					return submitResult{}, err
+				}
+				if fails >= maxSubmitFails {
+					ctx.Actions().SkipSummarization = true
+				}
 				return submitResult{}, err
 			}
 		}

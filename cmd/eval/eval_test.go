@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"strconv"
 	"testing"
 
 	"ingestion-adk/internal/store"
@@ -82,6 +83,46 @@ func TestScore(t *testing.T) {
 	flagged := rows([]string{"wh", "fragile"}, []string{"A", "t"}, []string{"B", "t"})
 	if s := score(rows([]string{"wh"}, []string{"B"}, []string{"A"}), flagged, nil); s.F1 != 1 || len(s.Missing) != 0 || s.EX {
 		t.Errorf("constant column omitted: %+v, want f1 1, nothing missing, not ex", s)
+	}
+	// A one-row gold is constant by definition but never implied: a wrong scalar fails, same name or aliased.
+	for _, pred := range []store.Rows{rows([]string{"n"}, []string{"7"}), rows([]string{"cnt"}, []string{"7"})} {
+		if s := score(pred, rows([]string{"n"}, []string{"42"}), nil); s.F1 != 0 || len(s.Missing) != 1 {
+			t.Errorf("wrong scalar %v: %+v, want f1 0, n missing", pred.Columns, s)
+		}
+	}
+	// Same name, zero overlap, multi-row constant gold: missing, not implied.
+	if s := score(rows([]string{"wh", "fragile"}, []string{"A", "f"}, []string{"B", "f"}), flagged, nil); len(s.Missing) != 1 || s.F1 != 0 {
+		t.Errorf("same-name constant mismatch: %+v, want fragile missing, f1 0", s)
+	}
+	// Alias with same rows and one rounded value: not missing, row F1 still counts the diff.
+	prod := rows([]string{"sku", "qty"}, []string{"a", "1.00"}, []string{"b", "2.00"}, []string{"c", "3.00"})
+	s = score(rows([]string{"product_id", "qty"}, []string{"a", "1"}, []string{"b", "2"}, []string{"c", "3.5"}), prod, nil)
+	if len(s.Missing) != 0 || math.Abs(s.F1-2.0/3) > 1e-9 || s.ColF1 < 0.8 {
+		t.Errorf("alias with near values: %+v, want nothing missing, f1 2/3", s)
+	}
+	// No pred column shares any value with gold column "sku": missing.
+	s = score(rows([]string{"product_id", "qty"}, []string{"x", "1"}, []string{"y", "2"}, []string{"z", "3"}), prod, nil)
+	if len(s.Missing) != 1 || s.Missing[0] != "sku" {
+		t.Errorf("zero overlap: %+v, want sku missing", s)
+	}
+	// Near: 19 of 20 rows right, F1 < 1 but col F1 >= 0.9 and nothing missing.
+	var g, p [][]string
+	for i := range 20 {
+		g = append(g, []string{strconv.Itoa(i)})
+		p = append(p, []string{strconv.Itoa(i)})
+	}
+	p[19][0] = "99"
+	if s := score(rows([]string{"id"}, p...), rows([]string{"id"}, g...), nil); s.F1 >= 1 || s.ColF1 < 0.9 || len(s.Missing) != 0 {
+		t.Errorf("near: %+v, want f1 < 1, col_f1 >= 0.9, nothing missing", s)
+	}
+	// alt_sql: the best-scoring gold wins; a tie keeps the expected SQL.
+	alt := rows([]string{"wh", "n"}, []string{"A", "4"}, []string{"B", "5"}, []string{"B", "NULL"})
+	pred := rows([]string{"wh", "n"}, []string{"A", "4"}, []string{"B", "5"}, []string{"B", "NULL"})
+	if s, used := bestScore(pred, []store.Rows{gold, alt}, nil); used != 1 || s.F1 != 1 {
+		t.Errorf("bestScore = %+v used %d, want f1 1 from alt 1", s, used)
+	}
+	if _, used := bestScore(gold, []store.Rows{gold, gold}, nil); used != 0 {
+		t.Errorf("bestScore tie used %d, want 0", used)
 	}
 	if got, want := (scores{}).reason(2, 3), "row count 2 vs 3"; got != want {
 		t.Errorf("reason = %q, want %q", got, want)

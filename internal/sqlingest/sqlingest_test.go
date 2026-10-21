@@ -2,13 +2,18 @@ package sqlingest
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"iter"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 
 	"ingestion-adk/internal/store"
@@ -134,5 +139,49 @@ func TestSourceDB(t *testing.T) {
 		if _, err := runReadOnly(ctx, src, scope, write); err == nil {
 			t.Errorf("write accepted: %q", write)
 		}
+	}
+}
+
+// submitLLM answers every request with a submit_doc call and counts the requests.
+type submitLLM struct{ calls int }
+
+func (*submitLLM) Name() string { return "fake" }
+func (m *submitLLM) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	m.calls++
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+			ID: fmt.Sprint("c", m.calls), Name: "submit_doc", Args: map[string]any{"description": "d", "columns": []any{}}}}}}}, nil)
+	}
+}
+
+func TestSubmitCap(t *testing.T) {
+	run := func(check func(context.Context, docArgs) error) (*submitLLM, string, error) {
+		llm := &submitLLM{}
+		submit, err := submitTool("submit_doc", "submit", check)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := llmagent.New(llmagent.Config{Name: "a", Model: llm, Tools: []tool.Tool{submit}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runAgent(context.Background(), a, map[string]any{}, "go")
+		return llm, out, err
+	}
+
+	llm, _, err := run(func(context.Context, docArgs) error { return errors.New("bad") })
+	if err == nil || llm.calls != maxSubmitFails {
+		t.Errorf("always failing: err=%v calls=%d, want error after %d calls", err, llm.calls, maxSubmitFails)
+	}
+
+	n := 0
+	llm, out, err := run(func(context.Context, docArgs) error {
+		if n++; n == 1 {
+			return errors.New("bad")
+		}
+		return nil
+	})
+	if err != nil || out == "" || llm.calls != 2 {
+		t.Errorf("fail then pass: out=%q err=%v calls=%d, want output after 2 calls", out, err, llm.calls)
 	}
 }

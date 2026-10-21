@@ -76,6 +76,18 @@ queries:
         AND cm.active_flag
       GROUP BY cm.company_name
       ORDER BY warehouse_count DESC, client_name;
+    alt_sql:
+      - |
+        SELECT cm.company_name AS client_name,
+               COUNT(DISTINCT cwc.warehouse_id) AS warehouse_count
+        FROM company_warehouse_config cwc
+        JOIN company_master cm ON cm.company_id = cwc.company_id
+        WHERE cwc.mapping_status = 'active'
+          AND cwc.active_flag
+          AND cm.active_flag
+        GROUP BY cm.company_name
+        ORDER BY warehouse_count DESC, client_name
+    ambiguous: true
     original_sql: |
       SELECT cm.company_name AS client_name,
              COUNT(DISTINCT cwc.warehouse_id) AS warehouse_count
@@ -91,6 +103,7 @@ queries:
       used active_flag only, which kept the 6 'onboarding' clients that hold active mappings.
       Mapping side keeps its own mapping_status/active_flag. 95 -> 89 rows (company_name is
       unique; the operator row has no mappings).
+      alt_sql added (2026-10-21): 'active' ambiguity: client status='active' vs active_flag alone (adds onboarding clients that have active mappings).
     key_columns: [client_name, warehouse_count]
     expected_row_count_range: [89, 89]
     notes: "TC-031. Mirror of TC-032 from the client side."

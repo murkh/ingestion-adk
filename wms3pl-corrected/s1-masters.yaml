@@ -84,6 +84,15 @@ queries:
         AND active_flag
       GROUP BY warehouse_region
       ORDER BY warehouse_count DESC, warehouse_region;
+    alt_sql:
+      - |
+        SELECT warehouse_region,
+               COUNT(*) AS warehouse_count
+        FROM warehouse_master
+        WHERE active_flag
+        GROUP BY warehouse_region
+        ORDER BY warehouse_count DESC, warehouse_region
+    ambiguous: true
     original_sql: |
       SELECT warehouse_region,
              COUNT(*) AS warehouse_count
@@ -96,6 +105,7 @@ queries:
       active_flag. Original filtered active_flag only, which let in the 1
       maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
       4 -> 4.
+      alt_sql added (2026-10-21): 'active' ambiguity: warehouse_status='active' vs active_flag alone (counts the maintenance warehouse).
     key_columns: [warehouse_region, warehouse_count]
     expected_row_count_range: [4, 4]
     notes: "TC-004. Four regions in the data: East | North | South | West."
@@ -112,6 +122,15 @@ queries:
         AND active_flag
       GROUP BY warehouse_type
       ORDER BY warehouse_count DESC, warehouse_type;
+    alt_sql:
+      - |
+        SELECT warehouse_type,
+               COUNT(*) AS warehouse_count
+        FROM warehouse_master
+        WHERE active_flag
+        GROUP BY warehouse_type
+        ORDER BY warehouse_count DESC, warehouse_type
+    ambiguous: true
     original_sql: |
       SELECT warehouse_type,
              COUNT(*) AS warehouse_count
@@ -124,6 +143,7 @@ queries:
       active_flag. Original filtered active_flag only, which let in the 1
       maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
       2 -> 1.
+      alt_sql added (2026-10-21): 'active' ambiguity: warehouse_status='active' vs active_flag alone (counts the maintenance warehouse).
     key_columns: [warehouse_type, warehouse_count]
     expected_row_count_range: [1, 1]
     notes: "TC-005. Two types: Fulfillment Center | Regional Warehouse."
@@ -199,6 +219,15 @@ queries:
         AND active_flag
       GROUP BY automation_level
       ORDER BY warehouse_count DESC, automation_level;
+    alt_sql:
+      - |
+        SELECT automation_level,
+               COUNT(*) AS warehouse_count
+        FROM warehouse_master
+        WHERE active_flag
+        GROUP BY automation_level
+        ORDER BY warehouse_count DESC, automation_level
+    ambiguous: true
     original_sql: |
       SELECT automation_level,
              COUNT(*) AS warehouse_count
@@ -211,6 +240,7 @@ queries:
       active_flag. Original filtered active_flag only, which let in the 1
       maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
       3 -> 3.
+      alt_sql added (2026-10-21): 'active' ambiguity: warehouse_status='active' vs active_flag alone (counts the maintenance warehouse).
     key_columns: [automation_level, warehouse_count]
     expected_row_count_range: [3, 3]
     notes: "TC-008. Automated | Semi-Automated | Manual."
@@ -301,6 +331,15 @@ queries:
         AND active_flag
       GROUP BY warehouse_management_system
       ORDER BY warehouse_count DESC;
+    alt_sql:
+      - |
+        SELECT warehouse_management_system,
+               COUNT(*) AS warehouse_count
+        FROM warehouse_master
+        WHERE active_flag
+        GROUP BY warehouse_management_system
+        ORDER BY warehouse_count DESC
+    ambiguous: true
     original_sql: |
       SELECT warehouse_management_system,
              COUNT(*) AS warehouse_count
@@ -313,6 +352,7 @@ queries:
       active_flag. Original filtered active_flag only, which let in the 1
       maintenance warehouse (7 active + 1 maintenance, all active_flag true). Rows
       1 -> 1.
+      alt_sql added (2026-10-21): 'active' ambiguity: warehouse_status='active' vs active_flag alone (counts the maintenance warehouse).
     key_columns: [warehouse_management_system, warehouse_count]
     expected_row_count_range: [1, 1]
     notes: |
@@ -332,6 +372,16 @@ queries:
         AND active_flag
       GROUP BY industry
       ORDER BY client_count DESC, industry;
+    alt_sql:
+      - |
+        SELECT industry,
+               COUNT(*) AS client_count
+        FROM company_master
+        WHERE company_type = 'client'
+          AND active_flag
+        GROUP BY industry
+        ORDER BY client_count DESC, industry
+    ambiguous: true
     original_sql: |
       SELECT industry,
              COUNT(*) AS client_count
@@ -345,6 +395,7 @@ queries:
       counted 6 onboarding + 2 suspended clients; the operator company row is
       status 'active' so company_type = 'client' is needed to keep it out (89
       active clients). Rows 11 -> 10.
+      alt_sql added (2026-10-21): 'active' ambiguity: status='active' vs active_flag alone (adds onboarding/suspended clients).
     key_columns: [industry, client_count]
     expected_row_count_range: [10, 10]
     notes: "TC-018. 11 industries in the data."
@@ -362,6 +413,16 @@ queries:
         AND active_flag
       GROUP BY primary_sales_channel
       ORDER BY client_count DESC, primary_sales_channel;
+    alt_sql:
+      - |
+        SELECT primary_sales_channel,
+               COUNT(*) AS client_count
+        FROM company_master
+        WHERE company_type = 'client'
+          AND active_flag
+        GROUP BY primary_sales_channel
+        ORDER BY client_count DESC, primary_sales_channel
+    ambiguous: true
     original_sql: |
       SELECT primary_sales_channel,
              COUNT(*) AS client_count
@@ -375,6 +436,7 @@ queries:
       counted 6 onboarding + 2 suspended clients; the operator company row is
       status 'active' so company_type = 'client' is needed to keep it out (89
       active clients). Rows 5 -> 4.
+      alt_sql added (2026-10-21): 'active' ambiguity: status='active' vs active_flag alone (adds onboarding/suspended clients).
     key_columns: [primary_sales_channel, client_count]
     expected_row_count_range: [4, 4]
     notes: "TC-021. D2C | Marketplace | Omnichannel | Retail."
@@ -422,6 +484,16 @@ queries:
         AND active_flag
       GROUP BY billing_cycle
       ORDER BY client_count DESC, billing_cycle;
+    alt_sql:
+      - |
+        SELECT billing_cycle,
+               COUNT(*) AS client_count
+        FROM company_master
+        WHERE company_type = 'client'
+          AND active_flag
+        GROUP BY billing_cycle
+        ORDER BY client_count DESC, billing_cycle
+    ambiguous: true
     original_sql: |
       SELECT billing_cycle,
              COUNT(*) AS client_count
@@ -435,6 +507,7 @@ queries:
       counted 6 onboarding + 2 suspended clients; the operator company row is
       status 'active' so company_type = 'client' is needed to keep it out (89
       active clients). Rows 4 -> 4.
+      alt_sql added (2026-10-21): 'active' ambiguity: status='active' vs active_flag alone (adds onboarding/suspended clients).
     key_columns: [billing_cycle, client_count]
     expected_row_count_range: [4, 4]
     notes: "TC-025. Fortnightly | Monthly | Quarterly."
@@ -453,6 +526,17 @@ queries:
         AND active_flag
       GROUP BY data_sync_frequency
       ORDER BY client_count DESC, data_sync_frequency;
+    alt_sql:
+      - |
+        SELECT data_sync_frequency,
+               COUNT(*) AS client_count
+        FROM company_master
+        WHERE api_integration_enabled
+          AND company_type = 'client'
+          AND active_flag
+        GROUP BY data_sync_frequency
+        ORDER BY client_count DESC, data_sync_frequency
+    ambiguous: true
     original_sql: |
       SELECT data_sync_frequency,
              COUNT(*) AS client_count
@@ -467,6 +551,7 @@ queries:
       counted 6 onboarding + 2 suspended clients; the operator company row is
       status 'active' so company_type = 'client' is needed to keep it out (89
       active clients). Rows 3 -> 3.
+      alt_sql added (2026-10-21): 'active' ambiguity: status='active' vs active_flag alone (adds onboarding/suspended clients).
     key_columns: [data_sync_frequency, client_count]
     expected_row_count_range: [3, 3]
     notes: "TC-026. The api_integration_enabled gate is part of the question."
@@ -484,6 +569,16 @@ queries:
         AND active_flag
       GROUP BY business_region
       ORDER BY client_count DESC, business_region;
+    alt_sql:
+      - |
+        SELECT business_region,
+               COUNT(*) AS client_count
+        FROM company_master
+        WHERE company_type = 'client'
+          AND active_flag
+        GROUP BY business_region
+        ORDER BY client_count DESC, business_region
+    ambiguous: true
     original_sql: |
       SELECT business_region,
              COUNT(*) AS client_count
@@ -497,6 +592,7 @@ queries:
       counted 6 onboarding + 2 suspended clients; the operator company row is
       status 'active' so company_type = 'client' is needed to keep it out (89
       active clients). Rows 5 -> 5.
+      alt_sql added (2026-10-21): 'active' ambiguity: status='active' vs active_flag alone (adds onboarding/suspended clients).
     key_columns: [business_region, client_count]
     expected_row_count_range: [5, 5]
     notes: |
@@ -764,6 +860,15 @@ queries:
         AND active_flag
       GROUP BY storage_type
       ORDER BY product_count DESC, storage_type;
+    alt_sql:
+      - |
+        SELECT storage_type,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE active_flag
+        GROUP BY storage_type
+        ORDER BY product_count DESC, storage_type
+    ambiguous: true
     original_sql: |
       SELECT storage_type,
              COUNT(*) AS product_count
@@ -775,6 +880,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts the 174 inactive-status products).
     key_columns: [storage_type, product_count]
     expected_row_count_range: [1, 1]
     notes: |
@@ -825,6 +931,15 @@ queries:
         AND active_flag
       GROUP BY abc_classification
       ORDER BY abc_classification;
+    alt_sql:
+      - |
+        SELECT abc_classification,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE active_flag
+        GROUP BY abc_classification
+        ORDER BY abc_classification
+    ambiguous: true
     original_sql: |
       SELECT abc_classification,
              COUNT(*) AS product_count
@@ -836,6 +951,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 3 -> 3.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts the 174 inactive-status products).
     key_columns: [abc_classification, product_count]
     expected_row_count_range: [3, 3]
     notes: "TC-059. A | B | C — ordered by class, not by count."
@@ -852,6 +968,23 @@ queries:
         AND active_flag
       GROUP BY xyz_classification
       ORDER BY xyz_classification;
+    alt_sql:
+      - |
+        SELECT xyz_classification,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE active_flag
+        GROUP BY xyz_classification
+        ORDER BY xyz_classification
+      - |
+        SELECT xyz_classification,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE product_lifecycle_status = 'active'
+          AND active_flag
+        GROUP BY xyz_classification
+        ORDER BY xyz_classification
+    ambiguous: true
     original_sql: |
       SELECT xyz_classification,
              COUNT(*) AS product_count
@@ -863,6 +996,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 3 -> 3.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts all 1200 products) vs product_lifecycle_status='active'.
     key_columns: [xyz_classification, product_count]
     expected_row_count_range: [3, 3]
     notes: "TC-060. X | Y | Z."
@@ -879,6 +1013,15 @@ queries:
         AND active_flag
       GROUP BY country_of_origin
       ORDER BY product_count DESC, country_of_origin;
+    alt_sql:
+      - |
+        SELECT country_of_origin,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE active_flag
+        GROUP BY country_of_origin
+        ORDER BY product_count DESC, country_of_origin
+    ambiguous: true
     original_sql: |
       SELECT country_of_origin,
              COUNT(*) AS product_count
@@ -890,6 +1033,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts the 174 inactive-status products).
     key_columns: [country_of_origin, product_count]
     expected_row_count_range: [1, 1]
     notes: "TC-062. Uniformly 'India' in this dataset — one row."
@@ -907,6 +1051,16 @@ queries:
         AND active_flag
       GROUP BY department, category
       ORDER BY department, category;
+    alt_sql:
+      - |
+        SELECT department,
+               category,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE active_flag
+        GROUP BY department, category
+        ORDER BY department, category
+    ambiguous: true
     original_sql: |
       SELECT department,
              category,
@@ -919,6 +1073,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 23 -> 23.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts the 174 inactive-status products).
     key_columns: [department, category, product_count]
     expected_row_count_range: [23, 23]
     notes: "TC-063. Two-level grouping."
@@ -993,6 +1148,19 @@ queries:
       FROM product_master
       WHERE product_status = 'active'
         AND active_flag;
+    alt_sql:
+      - |
+        SELECT COUNT(*) AS active_product_count,
+               COUNT(*) FILTER (
+                 WHERE marketplace_sku IS NULL
+                   AND amazon_asin IS NULL
+                   AND flipkart_fsn IS NULL
+                   AND myntra_style_code IS NULL
+                   AND shopify_product_id IS NULL
+               ) AS no_marketplace_identifier_count
+        FROM product_master
+        WHERE active_flag
+    ambiguous: true
     original_sql: |
       SELECT COUNT(*) AS active_product_count,
              COUNT(*) FILTER (
@@ -1008,6 +1176,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts the 174 inactive-status products).
     key_columns: [active_product_count, no_marketplace_identifier_count]
     expected_row_count_range: [1, 1]
     notes: |
@@ -1066,6 +1235,15 @@ queries:
         AND active_flag
       GROUP BY gst_rate
       ORDER BY gst_rate;
+    alt_sql:
+      - |
+        SELECT gst_rate,
+               COUNT(*) AS product_count
+        FROM product_master
+        WHERE active_flag
+        GROUP BY gst_rate
+        ORDER BY gst_rate
+    ambiguous: true
     original_sql: |
       SELECT gst_rate,
              COUNT(*) AS product_count
@@ -1077,6 +1255,7 @@ queries:
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
       so let in 174 product_status = 'inactive' (1026 active). Rows 4 -> 4.
+      alt_sql added (2026-10-21): 'active' ambiguity: product_status='active' vs active_flag alone (counts the 174 inactive-status products).
     key_columns: [gst_rate, product_count]
     expected_row_count_range: [4, 4]
     notes: "TC-069. Numeric grouping key — ordered by the rate, not the count."

@@ -40,7 +40,7 @@ func (t *Tools) seedContext(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	key := "temp:card:" + ctx.InvocationID()
 	v, err := ctx.State().Get(key)
 	if errors.Is(err, session.ErrStateKeyNotExist) {
-		if v, err = t.buildCard(ctx, contentText(ctx.UserContent())); err == nil {
+		if v, _, err = t.BuildCard(ctx, contentText(ctx.UserContent())); err == nil {
 			err = ctx.State().Set(key, v)
 		}
 	}
@@ -57,19 +57,20 @@ func (t *Tools) seedContext(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	return nil, nil
 }
 
-// buildCard runs one knowledge search for q and renders the card: the hit tables (plus their FK targets)
-// as compact schema, close approved Q→SQL pairs, and document chunks.
-func (t *Tools) buildCard(ctx context.Context, q string) (string, error) {
+// BuildCard runs one knowledge search for q and renders the card: the hit tables (plus their FK targets)
+// as compact schema, close approved Q→SQL pairs, and document chunks. dropped is how many collected
+// tables the token budget cut (exported for cmd/eval calibration).
+func (t *Tools) BuildCard(ctx context.Context, q string) (card string, dropped int, err error) {
 	if strings.TrimSpace(q) == "" {
-		return "", nil
+		return "", 0, nil
 	}
 	hits, err := t.Store.Search(ctx, store.QueryPrefix+q, store.Kinds, cardSearchK)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	all, err := t.Store.Tables(ctx)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	byName := map[string]store.Table{}
 	for _, tb := range all {
@@ -115,7 +116,13 @@ func (t *Tools) buildCard(ctx context.Context, q string) (string, error) {
 	for i, n := range names {
 		schema[i] = renderTable(byName[n].Info, byName[n].Doc)
 	}
-	return assembleCard(schema, examples, docs), nil
+	card = assembleCard(schema, examples, docs)
+	for _, s := range schema {
+		if !strings.Contains(card, s) {
+			dropped++
+		}
+	}
+	return card, dropped, nil
 }
 
 // assembleCard joins the card sections, dropping the lowest-ranked tables until it fits cardTokens.

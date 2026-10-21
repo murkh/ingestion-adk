@@ -40,6 +40,8 @@ type turn struct {
 	ExpectedSQL string   `json:"expected_sql"` // empty = not scored (document questions)
 	KeyColumns  []string `json:"key_columns"`  // gold columns scored; empty = all
 	RowRange    []int    `json:"-"`            // yaml expected_row_count_range [min, max]; checked by -check
+	AltSQL      []string `json:"-"`            // yaml alt_sql: other accepted answers; the best-scoring of these and ExpectedSQL counts
+	Ambiguous   bool     `json:"-"`            // yaml ambiguous: more than one reading of the question (recorded only)
 }
 
 // yamlFile is the wms3pl/*.yaml query format (evidence, notes and row-count ranges are not used).
@@ -51,6 +53,8 @@ type yamlFile struct {
 		GroundTruthSQL string   `yaml:"ground_truth_sql"`
 		KeyColumns     []string `yaml:"key_columns"`
 		RowRange       []int    `yaml:"expected_row_count_range"`
+		AltSQL         []string `yaml:"alt_sql"`
+		Ambiguous      bool     `yaml:"ambiguous"`
 	} `yaml:"queries"`
 }
 
@@ -66,7 +70,7 @@ func (c evalCase) turns() []turn {
 	if len(c.Turns) > 0 {
 		return c.Turns
 	}
-	return []turn{{c.Question, c.ExpectedSQL, nil, nil}}
+	return []turn{{c.Question, c.ExpectedSQL, nil, nil, nil, false}}
 }
 
 type result struct {
@@ -83,6 +87,7 @@ type result struct {
 	SQL        string   `json:"sql"`
 	SQLSource  string   `json:"sql_source"` // "answer" (shown in the final answer) or "run_sql" (last successful call)
 	Pass       *bool    `json:"pass"` // nil = not scored; true = F1 1
+	Near       bool     `json:"near"` // not a pass, but no key column missing and col_f1 >= 0.9
 	EX         bool     `json:"ex"`   // exact match on every gold column
 	F1         float64  `json:"f1"`
 	Precision  float64  `json:"precision"`
@@ -90,6 +95,8 @@ type result struct {
 	ColF1      float64  `json:"col_f1"`
 	PredRows   int      `json:"pred_rows"`
 	GoldRows   int      `json:"gold_rows"`
+	GoldUsed   *int     `json:"gold_used,omitempty"` // with alt_sql: 0 = expected_sql, n = alt_sql[n-1], whichever scored best
+	Ambiguous  bool     `json:"ambiguous"`
 	AgentError string   `json:"agent_error,omitempty"` // the agent run failed (model/tool-call error), not wrong SQL
 	Reason     string   `json:"reason,omitempty"`
 	Secs       float64  `json:"secs"`
@@ -102,6 +109,10 @@ func main() {
 	only := flag.String("only", "", "run only the case with this id")
 	check := flag.Bool("check", false, "only validate expected SQL (runs, key columns, rows > 0 and in range); no agent")
 	rescore := flag.String("rescore", "", "re-score an earlier run's .jsonl against the current expected SQL; no agent")
+	shortcut := flag.Bool("shortcut", false, "no agent: calibrate context card size and grade the top qa_pair's SQL as a golden shortcut")
+	// assumed openai.gpt-oss-120b Bedrock pricing ($ per M tokens), verify
+	priceIn := flag.Float64("price-in", 0.15, "input price, $ per M tokens")
+	priceOut := flag.Float64("price-out", 0.60, "output price, $ per M tokens")
 	jobs := flag.Int("j", 4, "cases run concurrently (1 = sequential; use 1 when measuring latency)")
 	flag.Parse()
 	ctx := context.Background()
@@ -152,6 +163,14 @@ func main() {
 			if _, err := keyIdx(want[t.ExpectedSQL], t.KeyColumns); err != nil {
 				log.Fatalf("%s: %v", c.ID, err)
 			}
+			for _, alt := range t.AltSQL {
+				if want[alt], err = tools.Query(ctx, alt); err != nil {
+					log.Fatalf("%s: alt_sql: %v", c.ID, err)
+				}
+				if _, err := keyIdx(want[alt], t.KeyColumns); err != nil {
+					log.Fatalf("%s: alt_sql: %v", c.ID, err)
+				}
+			}
 			if *check {
 				n := len(want[t.ExpectedSQL].Rows)
 				if err := checkRows(n, t.RowRange); err != nil {
@@ -168,6 +187,11 @@ func main() {
 		if bad > 0 {
 			os.Exit(1)
 		}
+		return
+	}
+
+	if *shortcut {
+		shortcutReport(ctx, tools, st, cases, want)
 		return
 	}
 
@@ -223,7 +247,7 @@ func main() {
 			results = append(results, res)
 		}
 	}
-	summarize(results)
+	summarize(results, *priceIn, *priceOut)
 	fmt.Println("→", outPath)
 }
 
@@ -245,16 +269,25 @@ func runCase(ctx context.Context, r *runner.Runner, tools *sqlingest.Tools, want
 		}
 		res.ID, res.Turn, res.Tags = c.ID, i+1, c.Tags
 		if t.ExpectedSQL != "" {
-			gold := want[t.ExpectedSQL]
-			res.GoldRows = len(gold.Rows)
+			golds := []store.Rows{want[t.ExpectedSQL]}
+			for _, alt := range t.AltSQL {
+				golds = append(golds, want[alt])
+			}
+			res.Ambiguous = t.Ambiguous
+			res.GoldRows = len(golds[0].Rows)
 			switch got, err := tools.Query(ctx, res.SQL); {
 			case res.SQL == "":
 				res.Reason = addReason(res.Reason, "no successful run_sql")
 			case err != nil:
 				res.Reason = addReason(res.Reason, "rerun: "+err.Error())
 			default:
-				s := score(got, gold, t.KeyColumns)
+				s, used := bestScore(got, golds, t.KeyColumns)
+				if len(golds) > 1 {
+					res.GoldUsed = &used
+				}
+				res.GoldRows = len(golds[used].Rows)
 				res.PredRows, res.EX, res.ColF1 = len(got.Rows), s.EX, s.ColF1
+				res.Near = s.F1 < 1 && s.ColF1 >= 0.9 && len(s.Missing) == 0
 				res.F1, res.Precision, res.Recall = s.F1, s.Precision, s.Recall
 				if s.F1 < 1 {
 					res.Reason = addReason(res.Reason, s.reason(res.PredRows, res.GoldRows))
@@ -328,7 +361,18 @@ type scores struct {
 	F1, Precision, Recall float64  // row-level, on gold's key columns
 	ColF1                 float64  // mean per-key-column value F1: partial credit when rows or a column are off
 	EX                    bool     // exact match on every gold column
-	Missing               []string // key columns with no pred column sharing at least half their values
+	Missing               []string // key columns with no pred column sharing any value
+}
+
+// bestScore scores pred against each gold (the expected SQL first, then its alt_sql results) and returns the
+// highest F1 with its index; a tie keeps the earlier gold.
+func bestScore(pred store.Rows, golds []store.Rows, keys []string) (best scores, used int) {
+	for i, g := range golds {
+		if s := score(pred, g, keys); i == 0 || s.F1 > best.F1 {
+			best, used = s, i
+		}
+	}
+	return best, used
 }
 
 // score compares pred to gold. Rows are multisets of normalized tuples (numbers rounded to 2 decimals).
@@ -349,8 +393,8 @@ func score(pred, gold store.Rows, keys []string) scores {
 		p := matchColumn(pred, gold, g)
 		goldVals := column(gold, g)
 		f := multisetF1(column(pred, p), goldVals)
-		if f < 0.5 && !strings.EqualFold(pred.Columns[p], gold.Columns[g]) {
-			if goldVals[0] == goldVals[len(goldVals)-1] {
+		if shared(column(pred, p), goldVals) == 0 {
+			if len(goldVals) > 1 && goldVals[0] == goldVals[len(goldVals)-1] && !strings.EqualFold(pred.Columns[p], gold.Columns[g]) {
 				continue // one value in every gold row (e.g. the flag filtered on): implied, not required
 			}
 			s.Missing = append(s.Missing, gold.Columns[g])
@@ -540,7 +584,7 @@ func loadFile(path string) ([]evalCase, error) {
 		cases := make([]evalCase, len(y.Queries))
 		for i, q := range y.Queries {
 			cases[i] = evalCase{ID: q.ID, Tags: []string{q.Tier},
-				Turns: []turn{{q.Question, strings.TrimSpace(q.GroundTruthSQL), q.KeyColumns, q.RowRange}}}
+				Turns: []turn{{q.Question, strings.TrimSpace(q.GroundTruthSQL), q.KeyColumns, q.RowRange, q.AltSQL, q.Ambiguous}}}
 		}
 		return cases, nil
 	}
@@ -588,13 +632,44 @@ func loadResults(path string) (map[string]result, error) {
 	return rs, nil
 }
 
-func summarize(rs []result) {
+// printTags prints one scored line per tag (plus "all") over rs.
+func printTags(rs []result) {
+	pass, near, ex, agentErr, scored := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
+	f1, colF1 := map[string]float64{}, map[string]float64{}
+	for _, r := range rs {
+		if r.Pass == nil {
+			continue
+		}
+		for _, tag := range append([]string{"all"}, r.Tags...) {
+			scored[tag]++
+			f1[tag] += r.F1
+			colF1[tag] += r.ColF1
+			if *r.Pass {
+				pass[tag]++
+			}
+			if r.Near {
+				near[tag]++
+			}
+			if r.EX {
+				ex[tag]++
+			}
+			if r.AgentError != "" {
+				agentErr[tag]++
+			}
+		}
+	}
+	for _, tag := range slices.Sorted(maps.Keys(scored)) {
+		n := float64(scored[tag])
+		fmt.Printf("%-4s n=%-3d pass=%d (%.0f%%) near=%d (%.0f%%) ex=%d (%.0f%%) mean_f1=%.3f mean_col_f1=%.3f agent_errors=%d\n", tag, scored[tag],
+			pass[tag], 100*float64(pass[tag])/n, near[tag], 100*float64(near[tag])/n, ex[tag], 100*float64(ex[tag])/n, f1[tag]/n, colF1[tag]/n, agentErr[tag])
+	}
+}
+
+func summarize(rs []result, priceIn, priceOut float64) {
 	var tok, tools, models, secs []float64
 	var cached int32
 	fired := map[string]int{}
 	var promptTok, outTok int32
-	pass, ex, agentErr, scored := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
-	f1, colF1 := map[string]float64{}, map[string]float64{}
 	for _, r := range rs {
 		promptTok += r.PromptTok
 		outTok += r.OutTok
@@ -610,35 +685,93 @@ func summarize(rs []result) {
 				fired[t]++
 			}
 		}
-		if r.Pass == nil {
-			continue
-		}
-		for _, tag := range append([]string{"all"}, r.Tags...) {
-			scored[tag]++
-			f1[tag] += r.F1
-			colF1[tag] += r.ColF1
-			if *r.Pass {
-				pass[tag]++
-			}
-			if r.EX {
-				ex[tag]++
-			}
-			if r.AgentError != "" {
-				agentErr[tag]++
-			}
-		}
 	}
 	fmt.Printf("\nturns=%d  median: tokens=%.0f tool_calls=%.0f model_calls=%.0f latency=%.1fs\n",
 		len(rs), median(tok), median(tools), median(models), median(secs))
 	fmt.Printf("total tokens: prompt=%d (cached %d) output=%d\n", promptTok, cached, outTok)
-	for _, tag := range slices.Sorted(maps.Keys(scored)) {
-		n := float64(scored[tag])
-		fmt.Printf("%-4s n=%-3d pass=%d (%.0f%%) ex=%d (%.0f%%) mean_f1=%.3f mean_col_f1=%.3f agent_errors=%d\n", tag, scored[tag],
-			pass[tag], 100*float64(pass[tag])/n, ex[tag], 100*float64(ex[tag])/n, f1[tag]/n, colF1[tag]/n, agentErr[tag])
+	const fullTurns = 226 // ponytail: wms3pl-corrected case count; derive from case files if the set changes
+	cost := (float64(promptTok)*priceIn + float64(outTok)*priceOut) / 1e6 // cached prompt tokens at input rate: upper bound
+	perTurn := cost / float64(max(len(rs), 1))
+	fmt.Printf("cost (cached at input rate, upper bound): $%.4f total, $%.5f/turn, projected full run (%d turns) $%.2f\n",
+		cost, perTurn, fullTurns, perTurn*fullTurns)
+	fmt.Println("full:")
+	printTags(rs)
+	var clean []result
+	for _, r := range rs {
+		if !r.Ambiguous {
+			clean = append(clean, r)
+		}
 	}
+	fmt.Printf("clean (excludes %d ambiguous cases):\n", len(rs)-len(clean))
+	printTags(clean)
 	for _, t := range slices.Sorted(maps.Keys(fired)) {
 		fmt.Printf("fires %-16s %.0f%% of turns\n", t, 100*float64(fired[t])/float64(len(rs)))
 	}
+}
+
+// shortcutReport (-shortcut) needs no LLM: per gold turn it sizes the context card (and counts turns whose
+// tables the token budget cut), then runs the top qa_pair's SQL against gold to see how often a golden
+// shortcut at each distance would be right. A qa_pair very close to the question is a leakage warning.
+func shortcutReport(ctx context.Context, tools *sqlingest.Tools, st *store.Store, cases []evalCase, want map[string]store.Rows) {
+	const leak = 0.15
+	edges := []float64{0.1, 0.2, 0.3, 0.4}
+	names := []string{"<0.1", "<0.2", "<0.3", "<0.4", ">=0.4", "none"}
+	n, pass := make([]int, len(names)), make([]int, len(names))
+	var toks []float64
+	drops := 0
+	for _, c := range cases {
+		for _, t := range c.turns() {
+			if t.ExpectedSQL == "" {
+				continue
+			}
+			card, dropped, err := tools.BuildCard(ctx, t.Question)
+			if err != nil {
+				log.Fatalf("%s: card: %v", c.ID, err)
+			}
+			toks = append(toks, float64(len(card)/4))
+			if dropped > 0 {
+				drops++
+			}
+			hits, err := st.Search(ctx, store.QueryPrefix+t.Question, []string{"qa_pair"}, 1)
+			if err != nil {
+				log.Fatalf("%s: search: %v", c.ID, err)
+			}
+			b, ok := len(names)-1, false // bucket "none" unless a hit with SQL runs and matches
+			if len(hits) > 0 {
+				d := hits[0].Distance
+				b = slices.IndexFunc(edges, func(e float64) bool { return d < e })
+				if b < 0 {
+					b = len(edges)
+				}
+				if d < leak {
+					fmt.Printf("%-24s LEAK qa_pair at distance %.3f: %q\n", c.ID, d, hits[0].Content)
+				}
+				sql, _ := hits[0].Metadata["sql"].(string)
+				if got, err := tools.Query(ctx, sql); sql != "" && err == nil {
+					ok = score(got, want[t.ExpectedSQL], t.KeyColumns).F1 == 1
+				}
+			}
+			n[b]++
+			if ok {
+				pass[b]++
+			}
+		}
+	}
+	fmt.Printf("\ncard tokens (est. bytes/4, budget cut tables in %d of %d turns): p50=%.0f p90=%.0f max=%.0f\n",
+		drops, len(toks), pctl(toks, 0.5), pctl(toks, 0.9), pctl(toks, 1))
+	fmt.Println("golden shortcut: top qa_pair distance bucket, turns, pass")
+	for i, name := range names {
+		fmt.Printf("%-6s n=%-4d pass=%d (%.0f%%)\n", name, n[i], pass[i], 100*float64(pass[i])/float64(max(n[i], 1)))
+	}
+}
+
+// pctl returns the p-quantile (0..1) of xs, nearest-rank.
+func pctl(xs []float64, p float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := slices.Sorted(slices.Values(xs))
+	return s[min(int(p*float64(len(s))), len(s)-1)]
 }
 
 func median(xs []float64) float64 {
@@ -660,6 +793,8 @@ func verdict(r result) string {
 		return "-"
 	case *p:
 		return "PASS"
+	case r.Near:
+		return "NEAR"
 	}
 	return "FAIL"
 }

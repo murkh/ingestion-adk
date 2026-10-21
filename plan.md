@@ -115,3 +115,14 @@ new `schema_index`/`golden_queries` tables (rag.embeddings already is that). Pla
 | Step | Tokens/q (median) | Cached tokens | Tool calls (median) | Model calls (median) | Pass rate | p50 latency |
 |---|---|---|---|---|---|---|
 | Baseline | | | | | | |
+
+## Eval reporting (2026-10-21)
+
+- Summary prints two blocks: `full:` (all cases) and `clean (excludes N ambiguous cases):` (no `ambiguous` tag).
+- Full set = regression gate for token-reduction steps: pass must be >= baseline.
+- Clean set = absolute accuracy and model comparison.
+- Verdicts: pass = row F1 == 1 against gold or any alt_sql; near = ColF1 >= 0.9, no missing key column, F1 < 1; fail otherwise.
+- `missing key columns` now means no pred column shares a value with that gold column.
+- Known noise: single-run, no variance measured yet (card-s234 31/67 vs gptoss-s234 33/67, same model/suite, differs by 2).
+- Offline adjudication in eval-out/adjudicate/ is for triaging new failures, never in the scoring loop.
+- Convention "active" = status column = 'active' AND active_flag; the 68 status+flag golds and the agent instruction share it.
