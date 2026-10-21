@@ -102,7 +102,7 @@ func main() {
 		AgentLoader:    loader,
 	}
 	rv := &review.Sublauncher{Store: st, Src: src, Tools: tools, Describer: describer, QAGenerator: qaGen, Repairer: repair,
-		LLMModel: llmName, LangfuseURL: mustEnv("LANGFUSE_URL")}
+		LLMModel: llmName, LangfuseURL: os.Getenv("LANGFUSE_URL")} // optional: Langfuse is an opt-in compose profile
 	l := universal.NewLauncher(console.NewLauncher(), web.NewLauncher(rv, api.NewLauncher(), webui.NewLauncher()))
 	if err := l.Execute(ctx, cfg, os.Args[1:]); err != nil {
 		log.Fatalf("run failed: %v\n\n%s", err, l.CommandLineSyntax())

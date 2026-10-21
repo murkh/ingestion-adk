@@ -1,6 +1,7 @@
 name: ingestion-adk
 
 # Local dev stack: pgvector (source + vectors DBs), TEI (HF embeddings), Langfuse v4 (tracing).
+# Langfuse and its deps are opt-in: `docker compose --profile langfuse up -d`.
 # Langfuse services are trimmed from https://github.com/langfuse/langfuse/blob/main/docker-compose.yml.
 # All secrets below are local-dev defaults. Change them before exposing anything.
 
@@ -67,6 +68,7 @@ services:
 
   langfuse-web:
     image: docker.langfuse.com/langfuse/langfuse:4.54.0
+    profiles: [langfuse]
     restart: unless-stopped
     depends_on: *langfuse-depends
     ports: ["127.0.0.1:3000:3000"]
@@ -88,12 +90,14 @@ services:
 
   langfuse-worker:
     image: docker.langfuse.com/langfuse/langfuse-worker:4.54.0
+    profiles: [langfuse]
     restart: unless-stopped
     depends_on: *langfuse-depends
     environment: *langfuse-env
 
   langfuse-postgres:
     image: postgres:17
+    profiles: [langfuse]
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -111,6 +115,7 @@ services:
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.12
+    profiles: [langfuse]
     restart: unless-stopped
     user: "101:101"
     environment:
@@ -129,6 +134,7 @@ services:
 
   minio:
     image: cgr.dev/chainguard/minio
+    profiles: [langfuse]
     restart: unless-stopped
     entrypoint: sh
     command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
@@ -147,6 +153,7 @@ services:
 
   redis:
     image: redis:7
+    profiles: [langfuse]
     restart: unless-stopped
     command: --requirepass myredissecret --maxmemory-policy noeviction
     volumes:

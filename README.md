@@ -7,21 +7,23 @@ Go ingestion pipeline built on [Google ADK for Go](https://github.com/google/adk
 
 ## Prerequisites
 - Go 1.26+
-- Docker Desktop with about 8 GB+ RAM allocated. Langfuse recommends 16 GiB.
+- Docker Desktop. Optional Langfuse tracing needs about 8 GB+ RAM (it recommends 16 GiB).
 - An OpenAI-compatible Chat Completions endpoint whose model supports **tool calling** and **`response_format` json_schema**.
 
 ## Run
 ```sh
 cp .env.example .env            # then set LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
-docker compose up -d            # pgvector, TEI (downloads the model on first start), Langfuse
+docker compose up -d            # pgvector, TEI (downloads the model on first start)
 go run ./cmd/server web api webui review
 ```
+
+Tracing is optional. To enable it, run `docker compose --profile langfuse up -d` and uncomment the `LANGFUSE_URL` / `OTEL_*` lines in `.env`.
 
 | URL | What |
 |---|---|
 | http://localhost:8080/review/ | Review pages: health, tables (introspection, include/exclude), table docs (describe, answer questions, approve), Q→SQL pairs (generate, validate, repair, approve), Load approved into pgvector, document ingest (PDF/DOCX/HTML/TXT/MD/URL), search tester |
 | http://localhost:8080/ui/ | ADK web UI: chat with agents, events, state |
-| http://localhost:3000 | Langfuse (login `admin@local.dev` / `admin12345`) |
+| http://localhost:3000 | Langfuse, `langfuse` profile only (login `admin@local.dev` / `admin12345`) |
 | http://localhost:8081 | TEI embeddings (`BAAI/bge-small-en-v1.5`, 384 dims) |
 
 Demo source DB: `postgres://source_ro:source_ro@localhost:5432/source`. It is read-only and seeded from `docker/initdb/seed/source-seed.sql`. Seeding only runs when the `pgvector_data` volume is first created. Reseed with `docker compose down -v`, which wipes **all** volumes, including Langfuse data.
