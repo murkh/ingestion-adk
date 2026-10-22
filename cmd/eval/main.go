@@ -106,7 +106,7 @@ type result struct {
 }
 
 func main() {
-	questions := flag.String("q", "eval/questions.jsonl", "questions file glob (.jsonl or .yaml)")
+	questions := flag.String("q", "wms3pl-corrected/*.yaml","questions file glob (.jsonl or .yaml)")
 	label := flag.String("label", "run", "name of this run (output file prefix)")
 	only := flag.String("only", "", "run only the case with this id")
 	check := flag.Bool("check", false, "only validate expected SQL (runs, key columns, rows > 0 and in range); no agent")
