@@ -74,33 +74,35 @@ func (c evalCase) turns() []turn {
 }
 
 type result struct {
-	ID         string   `json:"id"`
-	Turn       int      `json:"turn"`
-	Tags       []string `json:"tags"`
-	Question   string   `json:"question"`
-	PromptTok  int32    `json:"prompt_tok"`
-	OutTok     int32    `json:"out_tok"`
-	CachedTok  int32    `json:"cached_tok"`
-	ModelCalls int      `json:"model_calls"`
-	Tools      []string `json:"tools"`
-	SQLErrors  int      `json:"sql_errors"`
-	SQL        string   `json:"sql"`
-	SQLSource  string   `json:"sql_source"` // "answer" (shown in the final answer) or "run_sql" (last successful call)
-	Pass       *bool    `json:"pass"` // nil = not scored; true = F1 1
-	Near       bool     `json:"near"` // not a pass, but no key column missing and col_f1 >= 0.9
-	EX         bool     `json:"ex"`   // exact match on every gold column
-	F1         float64  `json:"f1"`
-	Precision  float64  `json:"precision"`
-	Recall     float64  `json:"recall"`
-	ColF1      float64  `json:"col_f1"`
-	PredRows   int      `json:"pred_rows"`
-	GoldRows   int      `json:"gold_rows"`
-	GoldUsed   *int     `json:"gold_used,omitempty"` // with alt_sql: 0 = expected_sql, n = alt_sql[n-1], whichever scored best
-	Ambiguous  bool     `json:"ambiguous"`
-	AgentError string   `json:"agent_error,omitempty"` // the agent run failed (model/tool-call error), not wrong SQL
-	Reason     string   `json:"reason,omitempty"`
-	Secs       float64  `json:"secs"`
-	Answer     string   `json:"answer"`
+	ID             string   `json:"id"`
+	Turn           int      `json:"turn"`
+	Tags           []string `json:"tags"`
+	Question       string   `json:"question"`
+	PromptTok      int32    `json:"prompt_tok"`
+	OutTok         int32    `json:"out_tok"`
+	CachedTok      int32    `json:"cached_tok"`
+	ModelCalls     int      `json:"model_calls"`
+	Tools          []string `json:"tools"`
+	SQLErrors      int      `json:"sql_errors"`
+	SQL            string   `json:"sql"`
+	SQLSource      string   `json:"sql_source"` // "answer" (shown in the final answer) or "run_sql" (last successful call)
+	Pass           *bool    `json:"pass"`       // nil = not scored; true = F1 1
+	Near           bool     `json:"near"`       // not a pass, but no key column missing and col_f1 >= 0.9
+	EX             bool     `json:"ex"`         // exact match on every gold column
+	F1             float64  `json:"f1"`
+	Precision      float64  `json:"precision"`
+	Recall         float64  `json:"recall"`
+	ColF1          float64  `json:"col_f1"`
+	PredRows       int      `json:"pred_rows"`
+	GoldRows       int      `json:"gold_rows"`
+	GoldUsed       *int     `json:"gold_used,omitempty"` // with alt_sql: 0 = expected_sql, n = alt_sql[n-1], whichever scored best
+	Ambiguous      bool     `json:"ambiguous"`
+	AgentError     string   `json:"agent_error,omitempty"` // the agent run failed (model/tool-call error), not wrong SQL
+	Reason         string   `json:"reason,omitempty"`
+	Platform       *bool    `json:"platform,omitempty"` // -platform-ruler verdict; nil = not graded
+	PlatformReason string   `json:"platform_reason,omitempty"`
+	Secs           float64  `json:"secs"`
+	Answer         string   `json:"answer"`
 }
 
 func main() {
@@ -114,6 +116,7 @@ func main() {
 	priceIn := flag.Float64("price-in", 0.15, "input price, $ per M tokens")
 	priceOut := flag.Float64("price-out", 0.60, "output price, $ per M tokens")
 	jobs := flag.Int("j", 4, "cases run concurrently (1 = sequential; use 1 when measuring latency)")
+	platformRuler := flag.Bool("platform-ruler", false, "also grade with the platform exec-match ruler (eval/compare.py): expected_sql only, 10-sig-fig numbers, midnight timestamp = date")
 	flag.Parse()
 	ctx := context.Background()
 	log.SetFlags(0)
@@ -223,7 +226,7 @@ func main() {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			perCase[k] = runCase(ctx, r, tools, want, prior, *rescore != "", c)
+			perCase[k] = runCase(ctx, r, tools, want, prior, *rescore != "", c, *platformRuler)
 			mu.Lock()
 			defer mu.Unlock()
 			for _, res := range perCase[k] {
@@ -231,9 +234,16 @@ func main() {
 				if res.AgentError != "" {
 					why = addReason("agent: "+res.AgentError, why)
 				}
-				fmt.Printf("%-24s t%d %-5s f1=%.2f col_f1=%.2f rows=%d/%d tok=%-6d model=%d tools=%v %.1fs %s\n", res.ID, res.Turn,
+				plat := ""
+				if res.Platform != nil {
+					plat = " plat=PASS"
+					if !*res.Platform {
+						plat = " plat=FAIL " + res.PlatformReason
+					}
+				}
+				fmt.Printf("%-24s t%d %-5s f1=%.2f col_f1=%.2f rows=%d/%d tok=%-6d model=%d tools=%v %.1fs %s%s\n", res.ID, res.Turn,
 					verdict(res), res.F1, res.ColF1, res.PredRows, res.GoldRows, res.PromptTok+res.OutTok, res.ModelCalls, res.Tools,
-					res.Secs, why)
+					res.Secs, why, plat)
 			}
 		})
 	}
@@ -253,7 +263,7 @@ func main() {
 
 // runCase runs (or, with rescore, reloads from prior) each turn of c in order and scores it against want.
 func runCase(ctx context.Context, r *runner.Runner, tools *sqlingest.Tools, want map[string]store.Rows,
-	prior map[string]result, rescore bool, c evalCase) []result {
+	prior map[string]result, rescore bool, c evalCase, platformRuler bool) []result {
 	var out []result
 	for i, t := range c.turns() {
 		var res result
@@ -292,6 +302,13 @@ func runCase(ctx context.Context, r *runner.Runner, tools *sqlingest.Tools, want
 				if s.F1 < 1 {
 					res.Reason = addReason(res.Reason, s.reason(res.PredRows, res.GoldRows))
 				}
+				if platformRuler {
+					m, why := platformMatch(got, golds[0], t.KeyColumns)
+					res.Platform, res.PlatformReason = &m, why
+				}
+			}
+			if platformRuler && res.Platform == nil {
+				res.Platform = new(bool)
 			}
 			pass := res.F1 == 1
 			res.Pass = &pass
@@ -635,6 +652,7 @@ func loadResults(path string) (map[string]result, error) {
 // printTags prints one scored line per tag (plus "all") over rs.
 func printTags(rs []result) {
 	pass, near, ex, agentErr, scored := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
+	plat, platOn := map[string]int{}, false
 	f1, colF1 := map[string]float64{}, map[string]float64{}
 	for _, r := range rs {
 		if r.Pass == nil {
@@ -656,12 +674,22 @@ func printTags(rs []result) {
 			if r.AgentError != "" {
 				agentErr[tag]++
 			}
+			if r.Platform != nil {
+				platOn = true
+				if *r.Platform {
+					plat[tag]++
+				}
+			}
 		}
 	}
 	for _, tag := range slices.Sorted(maps.Keys(scored)) {
 		n := float64(scored[tag])
-		fmt.Printf("%-4s n=%-3d pass=%d (%.0f%%) near=%d (%.0f%%) ex=%d (%.0f%%) mean_f1=%.3f mean_col_f1=%.3f agent_errors=%d\n", tag, scored[tag],
-			pass[tag], 100*float64(pass[tag])/n, near[tag], 100*float64(near[tag])/n, ex[tag], 100*float64(ex[tag])/n, f1[tag]/n, colF1[tag]/n, agentErr[tag])
+		pl := ""
+		if platOn {
+			pl = fmt.Sprintf(" platform=%d (%.0f%%)", plat[tag], 100*float64(plat[tag])/n)
+		}
+		fmt.Printf("%-4s n=%-3d pass=%d (%.0f%%) near=%d (%.0f%%) ex=%d (%.0f%%) mean_f1=%.3f mean_col_f1=%.3f agent_errors=%d%s\n", tag, scored[tag],
+			pass[tag], 100*float64(pass[tag])/n, near[tag], 100*float64(near[tag])/n, ex[tag], 100*float64(ex[tag])/n, f1[tag]/n, colF1[tag]/n, agentErr[tag], pl)
 	}
 }
 
@@ -689,7 +717,7 @@ func summarize(rs []result, priceIn, priceOut float64) {
 	fmt.Printf("\nturns=%d  median: tokens=%.0f tool_calls=%.0f model_calls=%.0f latency=%.1fs\n",
 		len(rs), median(tok), median(tools), median(models), median(secs))
 	fmt.Printf("total tokens: prompt=%d (cached %d) output=%d\n", promptTok, cached, outTok)
-	const fullTurns = 226 // ponytail: wms3pl-corrected case count; derive from case files if the set changes
+	const fullTurns = 226                                                 // ponytail: wms3pl-corrected case count; derive from case files if the set changes
 	cost := (float64(promptTok)*priceIn + float64(outTok)*priceOut) / 1e6 // cached prompt tokens at input rate: upper bound
 	perTurn := cost / float64(max(len(rs), 1))
 	fmt.Printf("cost (cached at input rate, upper bound): $%.4f total, $%.5f/turn, projected full run (%d turns) $%.2f\n",

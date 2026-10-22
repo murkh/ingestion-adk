@@ -131,3 +131,44 @@ func TestScore(t *testing.T) {
 		t.Error("keyIdx: want error for a key column gold lacks")
 	}
 }
+
+func TestPlatformMatch(t *testing.T) {
+	ab := rows([]string{"k", "v"}, []string{"A", "1"}, []string{"B", "2"})
+	status := rows([]string{"no", "status"}, []string{"1", "created"}, []string{"2", "created"})
+	for name, c := range map[string]struct {
+		pred, gold store.Rows
+		keys       []string
+		want       bool
+	}{
+		"row order":              {rows([]string{"k", "v"}, []string{"B", "2"}, []string{"A", "1"}), ab, nil, true},
+		"row count differs":      {rows([]string{"k", "v"}, []string{"A", "1"}), ab, nil, false},
+		"renamed columns":        {rows([]string{"x", "y"}, []string{"B", "2"}, []string{"A", "1"}), ab, nil, true},
+		"wrong pairing":          {rows([]string{"x", "y"}, []string{"A", "2"}, []string{"B", "1"}), ab, nil, false},
+		"constant key dropped":   {rows([]string{"no"}, []string{"2"}, []string{"1"}), status, nil, true},
+		"constant key differs":   {rows([]string{"no", "status"}, []string{"1", "shipped"}, []string{"2", "shipped"}), status, nil, false},
+		"single row missing key": {rows([]string{"no"}, []string{"1"}), rows([]string{"no", "status"}, []string{"1", "created"}), nil, false},
+		"trailing zeros":         {rows([]string{"n"}, []string{"100.00"}), rows([]string{"n"}, []string{"100"}), nil, true},
+		"float noise":            {rows([]string{"n"}, []string{"8699.961999999998"}), rows([]string{"n"}, []string{"8699.962"}), nil, true},
+		"close numbers differ":   {rows([]string{"n"}, []string{"0.123"}), rows([]string{"n"}, []string{"0.124"}), nil, false},
+		"midnight timestamp":     {rows([]string{"d"}, []string{"2026-01-01 00:00:00"}), rows([]string{"d"}, []string{"2026-01-01"}), nil, true},
+		"timestamp with time":    {rows([]string{"d"}, []string{"2026-01-01 10:00:00"}), rows([]string{"d"}, []string{"2026-01-01"}), nil, false},
+		"null vs null":           {rows([]string{"n"}, []string{"NULL"}), rows([]string{"n"}, []string{"NULL"}), nil, true},
+		"null vs zero":           {rows([]string{"n"}, []string{"0"}), rows([]string{"n"}, []string{"NULL"}), nil, false},
+		"key columns only":       {rows([]string{"k", "v"}, []string{"A", "9"}, []string{"B", "9"}), ab, []string{"k"}, true},
+	} {
+		if got, why := platformMatch(c.pred, c.gold, c.keys); got != c.want {
+			t.Errorf("%s: got %v (%s), want %v", name, got, why, c.want)
+		}
+	}
+}
+
+func TestCanon(t *testing.T) {
+	for in, want := range map[string]string{"100": "100", "100.0": "100", "-0": "0", "NaN": "nan", "1.5e3": "1500", "abc": "abc", "2026-01-01 00:00:00+00": "2026-01-01"} {
+		if got := canon(&in); got != want {
+			t.Errorf("canon(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if canon(nil) != "\x00NULL" {
+		t.Error("nil")
+	}
+}
