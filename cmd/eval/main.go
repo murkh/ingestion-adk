@@ -80,7 +80,6 @@ type result struct {
 	Question       string   `json:"question"`
 	PromptTok      int32    `json:"prompt_tok"`
 	OutTok         int32    `json:"out_tok"`
-	CachedTok      int32    `json:"cached_tok"`
 	ModelCalls     int      `json:"model_calls"`
 	Tools          []string `json:"tools"`
 	SQLErrors      int      `json:"sql_errors"`
@@ -271,7 +270,7 @@ func runCase(ctx context.Context, r *runner.Runner, tools *sqlingest.Tools, want
 			res = runTurn(ctx, r, c.ID, t.Question)
 		} else if p, ok := prior[fmt.Sprintf("%s/%d", c.ID, i+1)]; ok {
 			// Same agent output, scored against the current expected SQL.
-			res = result{Question: p.Question, PromptTok: p.PromptTok, OutTok: p.OutTok, CachedTok: p.CachedTok,
+			res = result{Question: p.Question, PromptTok: p.PromptTok, OutTok: p.OutTok,
 				ModelCalls: p.ModelCalls, Tools: p.Tools, SQLErrors: p.SQLErrors, SQL: p.SQL, SQLSource: p.SQLSource,
 				AgentError: p.AgentError, Secs: p.Secs, Answer: p.Answer}
 		} else {
@@ -337,7 +336,6 @@ func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result 
 			res.ModelCalls++
 			res.PromptTok += u.PromptTokenCount
 			res.OutTok += u.CandidatesTokenCount
-			res.CachedTok += u.CachedContentTokenCount
 		}
 		if ev.Content == nil {
 			continue
@@ -695,7 +693,6 @@ func printTags(rs []result) {
 
 func summarize(rs []result, priceIn, priceOut float64) {
 	var tok, tools, models, secs []float64
-	var cached int32
 	fired := map[string]int{}
 	var promptTok, outTok int32
 	for _, r := range rs {
@@ -705,7 +702,6 @@ func summarize(rs []result, priceIn, priceOut float64) {
 		tools = append(tools, float64(len(r.Tools)))
 		models = append(models, float64(r.ModelCalls))
 		secs = append(secs, r.Secs)
-		cached += r.CachedTok
 		seen := map[string]bool{}
 		for _, t := range r.Tools {
 			if !seen[t] {
@@ -716,11 +712,11 @@ func summarize(rs []result, priceIn, priceOut float64) {
 	}
 	fmt.Printf("\nturns=%d  median: tokens=%.0f tool_calls=%.0f model_calls=%.0f latency=%.1fs\n",
 		len(rs), median(tok), median(tools), median(models), median(secs))
-	fmt.Printf("total tokens: prompt=%d (cached %d) output=%d\n", promptTok, cached, outTok)
+	fmt.Printf("total tokens: prompt=%d output=%d\n", promptTok, outTok)
 	const fullTurns = 226                                                 // ponytail: wms3pl-corrected case count; derive from case files if the set changes
-	cost := (float64(promptTok)*priceIn + float64(outTok)*priceOut) / 1e6 // cached prompt tokens at input rate: upper bound
+	cost := (float64(promptTok)*priceIn + float64(outTok)*priceOut) / 1e6 // every prompt token at full input rate; caching never discounted
 	perTurn := cost / float64(max(len(rs), 1))
-	fmt.Printf("cost (cached at input rate, upper bound): $%.4f total, $%.5f/turn, projected full run (%d turns) $%.2f\n",
+	fmt.Printf("cost: $%.4f total, $%.5f/turn, projected full run (%d turns) $%.2f\n",
 		cost, perTurn, fullTurns, perTurn*fullTurns)
 	fmt.Println("full:")
 	printTags(rs)
