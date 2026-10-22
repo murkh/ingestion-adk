@@ -87,6 +87,7 @@ type result struct {
 	SQLSource      string   `json:"sql_source"` // "answer" (shown in the final answer) or "run_sql" (last successful call)
 	Pass           *bool    `json:"pass"`       // nil = not scored; true = F1 1
 	Near           bool     `json:"near"`       // not a pass, but no key column missing and col_f1 >= 0.9
+	Diff           []string `json:"diff,omitempty"` // NEAR only: up to 5 gold-only (-) and 5 pred-only (+) key tuples
 	EX             bool     `json:"ex"`         // exact match on every gold column
 	F1             float64  `json:"f1"`
 	Precision      float64  `json:"precision"`
@@ -104,6 +105,9 @@ type result struct {
 	Answer         string   `json:"answer"`
 }
 
+// unpinned matches SQL that reads the clock: golds must pin their dates (an explicit LIMIT is allowed, see the yaml ROW-CAP RULE).
+var unpinned = regexp.MustCompile(`(?i)\b(current_date|current_time|current_timestamp|localtime|localtimestamp)\b|\b(now|clock_timestamp|statement_timestamp|transaction_timestamp)\s*\(|'(now|today|yesterday|tomorrow)'`)
+
 func main() {
 	questions := flag.String("q", "wms3pl-corrected/*.yaml","questions file glob (.jsonl or .yaml)")
 	label := flag.String("label", "run", "name of this run (output file prefix)")
@@ -115,10 +119,15 @@ func main() {
 	priceIn := flag.Float64("price-in", 0.15, "input price, $ per M tokens")
 	priceOut := flag.Float64("price-out", 0.60, "output price, $ per M tokens")
 	jobs := flag.Int("j", 4, "cases run concurrently (1 = sequential; use 1 when measuring latency)")
-	platformRuler := flag.Bool("platform-ruler", false, "also grade with the platform exec-match ruler (eval/compare.py): expected_sql only, 10-sig-fig numbers, midnight timestamp = date")
+	platformRuler := flag.Bool("platform-ruler", false, "also grade with the platform exec-match ruler (eval/compare.py): expected_sql or any alt_sql, 10-sig-fig numbers, midnight timestamp = date")
+	mergeFlag := flag.String("merge", "", "comma-separated .jsonl runs: per-case pass counts, pass@all/any/majority and flip list; no agent")
 	flag.Parse()
 	ctx := context.Background()
 	log.SetFlags(0)
+	if *mergeFlag != "" {
+		mergeReport(strings.Split(*mergeFlag, ","))
+		return
+	}
 	if err := loadDotEnv(".env"); err != nil {
 		log.Fatal(err)
 	}
@@ -175,9 +184,26 @@ func main() {
 			}
 			if *check {
 				n := len(want[t.ExpectedSQL].Rows)
+				var bads []string
 				if err := checkRows(n, t.RowRange); err != nil {
+					bads = append(bads, err.Error())
+				}
+				for _, q := range append([]string{t.ExpectedSQL}, t.AltSQL...) {
+					if unpinned.MatchString(q) {
+						bads = append(bads, "unpinned date: "+unpinned.FindString(q))
+					}
+				}
+				for i, alt := range t.AltSQL {
+					if err := checkRows(len(want[alt].Rows), t.RowRange); err != nil {
+						bads = append(bads, fmt.Sprintf("alt_sql %d: %v", i+1, err))
+					}
+					if score(want[alt], want[t.ExpectedSQL], t.KeyColumns).F1 == 1 {
+						bads = append(bads, fmt.Sprintf("alt_sql %d duplicates expected_sql", i+1))
+					}
+				}
+				if len(bads) > 0 {
 					bad++
-					fmt.Printf("%-24s rows=%d BAD %v\n", c.ID, n, err)
+					fmt.Printf("%-24s rows=%d BAD %s\n", c.ID, n, strings.Join(bads, "; "))
 				} else {
 					fmt.Printf("%-24s rows=%d ok\n", c.ID, n)
 				}
@@ -297,12 +323,20 @@ func runCase(ctx context.Context, r *runner.Runner, tools *sqlingest.Tools, want
 				res.GoldRows = len(golds[used].Rows)
 				res.PredRows, res.EX, res.ColF1 = len(got.Rows), s.EX, s.ColF1
 				res.Near = s.F1 < 1 && s.ColF1 >= 0.9 && len(s.Missing) == 0
+				if res.Near {
+					res.Diff = diffRows(got, golds[used], s.pi, s.gi)
+				}
 				res.F1, res.Precision, res.Recall = s.F1, s.Precision, s.Recall
 				if s.F1 < 1 {
 					res.Reason = addReason(res.Reason, s.reason(res.PredRows, res.GoldRows))
 				}
 				if platformRuler {
-					m, why := platformMatch(got, golds[0], t.KeyColumns)
+					m, why := platformMatch(got, golds[0], t.KeyColumns) // a miss reports expected_sql's reason
+					for _, g := range golds[1:] {
+						if ok, w := platformMatch(got, g, t.KeyColumns); ok && !m {
+							m, why = true, w
+						}
+					}
 					res.Platform, res.PlatformReason = &m, why
 				}
 			}
@@ -377,6 +411,7 @@ type scores struct {
 	ColF1                 float64  // mean per-key-column value F1: partial credit when rows or a column are off
 	EX                    bool     // exact match on every gold column
 	Missing               []string // key columns with no pred column sharing any value
+	gi, pi                []int    // gold and matched pred columns the row F1 compared (implied constants skipped)
 }
 
 // bestScore scores pred against each gold (the expected SQL first, then its alt_sql results) and returns the
@@ -422,6 +457,7 @@ func score(pred, gold store.Rows, keys []string) scores {
 	if len(colF1) == 0 {
 		s.ColF1 = 1
 	}
+	s.gi, s.pi = gi, pi
 	s.F1, s.Precision, s.Recall = rowF1(pred, gold, pi, gi)
 	all, _ := keyIdx(gold, nil)
 	allPred := make([]int, len(all))
@@ -467,6 +503,40 @@ func rowF1(pred, gold store.Rows, pi, gi []int) (f1, precision, recall float64) 
 		f1 = 2 * precision * recall / (precision + recall)
 	}
 	return f1, precision, recall
+}
+
+// diffRows lists up to 5 gold-only ("- ") and 5 pred-only ("+ ") tuples over the columns score compared (pi, gi),
+// same multiset logic as rowF1.
+func diffRows(pred, gold store.Rows, pi, gi []int) []string {
+	left := map[string]int{}
+	for _, row := range gold.Rows {
+		left[tuple(row, gi)]++
+	}
+	var extra []string
+	for _, row := range pred.Rows {
+		if t := tuple(row, pi); left[t] > 0 {
+			left[t]--
+		} else {
+			extra = append(extra, t)
+		}
+	}
+	var missing []string
+	for t, n := range left {
+		for range n {
+			missing = append(missing, t)
+		}
+	}
+	var out []string
+	for _, side := range []struct {
+		sign string
+		ts   []string
+	}{{"- ", missing}, {"+ ", extra}} {
+		slices.Sort(side.ts)
+		for _, t := range side.ts[:min(len(side.ts), 5)] {
+			out = append(out, side.sign+strings.ReplaceAll(t, "\x1f", " | "))
+		}
+	}
+	return out
 }
 
 // multisetF1 is the F1 of two sorted value multisets.
@@ -647,6 +717,75 @@ func loadResults(path string) (map[string]result, error) {
 	return rs, nil
 }
 
+// merge returns each scored "id/turn" key's pass count over runs; the runs must score the same keys.
+func merge(runs []map[string]result) (map[string]int, error) {
+	pass := map[string]int{}
+	for n, run := range runs {
+		scored := 0
+		for k, r := range run {
+			if r.Pass == nil {
+				continue
+			}
+			scored++
+			if n > 0 {
+				if _, ok := pass[k]; !ok {
+					return nil, fmt.Errorf("run %d scores %s, run 1 does not", n+1, k)
+				}
+			} else {
+				pass[k] = 0
+			}
+			if *r.Pass {
+				pass[k]++
+			}
+		}
+		if scored != len(pass) {
+			return nil, fmt.Errorf("run %d scores %d cases, run 1 scores %d", n+1, scored, len(pass))
+		}
+	}
+	return pass, nil
+}
+
+// mergeReport (-merge) prints pass@all/any/majority and the flip list over the runs in paths.
+func mergeReport(paths []string) {
+	var runs []map[string]result
+	for _, p := range paths {
+		if p == "" {
+			log.Fatal("-merge: empty path in the list")
+		}
+		run, err := loadResults(p)
+		if err != nil {
+			log.Fatal(err)
+		}
+		runs = append(runs, run)
+	}
+	pass, err := merge(runs)
+	if err != nil {
+		log.Fatal(err)
+	}
+	n := len(runs)
+	var all, anyP, maj int
+	var flips []string
+	for k, c := range pass {
+		if c == n {
+			all++
+		}
+		if c > 0 {
+			anyP++
+		}
+		if c*2 > n {
+			maj++
+		}
+		if c > 0 && c < n {
+			flips = append(flips, fmt.Sprintf("%-24s %d/%d", k, c, n))
+		}
+	}
+	slices.Sort(flips)
+	fmt.Printf("keys=%d runs=%d pass@all=%d pass@any=%d majority=%d flips=%d\n", len(pass), n, all, anyP, maj, len(flips))
+	for _, f := range flips {
+		fmt.Println(f)
+	}
+}
+
 // printTags prints one scored line per tag (plus "all") over rs.
 func printTags(rs []result) {
 	pass, near, ex, agentErr, scored := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
@@ -728,6 +867,20 @@ func summarize(rs []result, priceIn, priceOut float64) {
 	}
 	fmt.Printf("clean (excludes %d ambiguous cases):\n", len(rs)-len(clean))
 	printTags(clean)
+	hdr := false
+	for _, r := range rs {
+		if !r.Near {
+			continue
+		}
+		if !hdr {
+			fmt.Println("near:")
+			hdr = true
+		}
+		fmt.Printf("%-24s t%d\n", r.ID, r.Turn)
+		for _, d := range r.Diff {
+			fmt.Println("    " + d)
+		}
+	}
 	for _, t := range slices.Sorted(maps.Keys(fired)) {
 		fmt.Printf("fires %-16s %.0f%% of turns\n", t, 100*float64(fired[t])/float64(len(rs)))
 	}
@@ -742,7 +895,7 @@ func shortcutReport(ctx context.Context, tools *sqlingest.Tools, st *store.Store
 	names := []string{"<0.1", "<0.2", "<0.3", "<0.4", ">=0.4", "none"}
 	n, pass := make([]int, len(names)), make([]int, len(names))
 	var toks []float64
-	drops := 0
+	drops, droppedSum := 0, 0
 	for _, c := range cases {
 		for _, t := range c.turns() {
 			if t.ExpectedSQL == "" {
@@ -753,6 +906,7 @@ func shortcutReport(ctx context.Context, tools *sqlingest.Tools, st *store.Store
 				log.Fatalf("%s: card: %v", c.ID, err)
 			}
 			toks = append(toks, float64(len(card)/4))
+			droppedSum += dropped
 			if dropped > 0 {
 				drops++
 			}
@@ -781,8 +935,8 @@ func shortcutReport(ctx context.Context, tools *sqlingest.Tools, st *store.Store
 			}
 		}
 	}
-	fmt.Printf("\ncard tokens (est. bytes/4, budget cut tables in %d of %d turns): p50=%.0f p90=%.0f max=%.0f\n",
-		drops, len(toks), pctl(toks, 0.5), pctl(toks, 0.9), pctl(toks, 1))
+	fmt.Printf("\ncard tokens (est. bytes/4, budget cut tables in %d of %d turns, mean %.2f dropped/turn): p50=%.0f p90=%.0f max=%.0f\n",
+		drops, len(toks), float64(droppedSum)/float64(max(len(toks), 1)), pctl(toks, 0.5), pctl(toks, 0.9), pctl(toks, 1))
 	fmt.Println("golden shortcut: top qa_pair distance bucket, turns, pass")
 	for i, name := range names {
 		fmt.Printf("%-6s n=%-4d pass=%d (%.0f%%)\n", name, n[i], pass[i], 100*float64(pass[i])/float64(max(n[i], 1)))

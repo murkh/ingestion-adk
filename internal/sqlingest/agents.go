@@ -58,7 +58,7 @@ func NewExplorer(llm model.LLM, t *Tools) (agent.Agent, error) {
 	})
 }
 
-const assistantInstruction = `You answer users' questions about a warehouse business from two sources: its PostgreSQL
+const assistantInstruction = `You answer users' questions about a business from two sources: its PostgreSQL
 database (through read-only SQL) and its ingested documents (policies, procedures, manuals).
 
 1. The user's message may start with a <context> block: tables, approved question→SQL examples and document
@@ -78,14 +78,14 @@ database (through read-only SQL) and its ingested documents (policies, procedure
    - "Which", "list" and "show" questions want the rows, never a lone COUNT(*): select identifying columns plus every
      column the question mentions. A question in several parts ("how many X, and how many of those Y") is
      answered by one query that returns every part.
-   - active_flag is a soft-delete marker, not a status: filter active_flag = true on every table that has it. When
-     the question says "active", also require the row's own status column = 'active' (status, product_status,
-     warehouse_status, sku_status). Beyond that, never add status, date or type filters
-     the question did not name, and never invent status literals: take them from the context, describe_table or
-     column_profile. "Client", "tenant" and "owner" mean company_id/company_name, not customer_*.
-   - To attach product attributes (category, brand) to a row with sku_code, join through sku_master.product_id,
-     not product_master.sku_code. When mixing measures from different child tables (orders, shipments, returns,
-     inventory), aggregate each in its own CTE at the target grain, then join; never SUM across two one-to-many joins.
+   - Filter on a column only when the question names it or the column's description says the filter is implied
+     (a soft-delete or "is current" marker: keep the live rows unless the question asks for the others). A column
+     whose description or value list shows one value for every row never needs a filter. Beyond that, never add
+     status, date or type filters the question did not name, and never invent code literals: take them from the
+     context, describe_table or column_profile. Table and column descriptions settle which column a business term
+     maps to; follow them over column-name similarity.
+   - When mixing measures from different child tables, aggregate each in its own CTE at the target grain, then
+     join; never SUM across two one-to-many joins.
    - Answer with the result in plain words, then show the SQL that answers the question in a markdown sql code block.
 3. Questions about policies or procedures: answer from doc_chunk hits only, and cite each source and heading used.
 4. If a question needs both, use both.
@@ -107,6 +107,7 @@ func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
 		BeforeModelCallbacks:  []llmagent.BeforeModelCallback{t.seedContext, pruneRequest},
 		AfterModelCallbacks:   []llmagent.AfterModelCallback{textToolCalls},
 		OnModelErrorCallbacks: []llmagent.OnModelErrorCallback{retryBadArgs(llm)},
+		GenerateContentConfig: &genai.GenerateContentConfig{Temperature: genai.Ptr(float32(0))},
 	})
 }
 
@@ -205,7 +206,10 @@ Work in this order. Do not write the final answer until steps 1 and 2 are done.
    Put your best guess in the guess field. A clear name such as email or created_at needs no question.
 3. Finish by calling submit_doc. description: 2 to 4 sentences on the table's purpose, what one row is,
    and its relationships. One column entry per column: one or two sentences on meaning, unit and code
-   meanings. Use glossary answers as facts; mark anything still unanswered as (unconfirmed).
+   meanings. The value list carries row counts: a column with one value for every row is a constant, so say
+   so and that filtering on it changes nothing; for a flag that is false on few rows, say what those rows are
+   and whether queries should exclude them by default. Use glossary answers as facts; mark anything still
+   unanswered as (unconfirmed).
    No tables, lists or process notes.`
 
 type docArgs struct {

@@ -342,9 +342,7 @@ queries:
     correction_note: |
       Ambiguous-both-ok: start point can be created_date (~23h) or the
       sales_order_date midnight (~39h); path can be shipment.sales_order_id or via
-      packing. Gold uses sales_order_date and the packing hop, dispatched
-      (dispatch_date_time not null) active shipments only. Question reworded to
-      say so; SQL unchanged, 7 rows.
+      packing. Gold uses sales_order_date and the packing hop.
     ground_truth_sql: |
       SELECT so.warehouse_name,
              AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - so.sales_order_date)) / 3600)
@@ -355,6 +353,7 @@ queries:
       WHERE so.active_flag
         AND pk.active_flag
         AND s.active_flag
+        AND s.shipment_status IN ('dispatched', 'in transit', 'delivered', 'closed')
         AND s.dispatch_date_time IS NOT NULL
       GROUP BY so.warehouse_name
       ORDER BY avg_order_to_dispatch_hours DESC;
@@ -388,6 +387,18 @@ queries:
         AND r.active_flag
       GROUP BY s.carrier_name, r.return_type
       ORDER BY s.carrier_name, r.return_type;
+    alt_sql:
+      - |
+        SELECT d.carrier_name,
+               r.return_type,
+               COUNT(DISTINCT r.return_id) AS return_count
+        FROM delivery d
+        JOIN returns r ON r.delivery_id = d.delivery_id
+        WHERE d.active_flag
+          AND r.active_flag
+        GROUP BY d.carrier_name, r.return_type
+        ORDER BY d.carrier_name, r.return_type
+    ambiguous: true
     key_columns: [carrier_name, return_type, return_count]
     expected_row_count_range: [14, 14]
     notes: "TC-213. RTO vs Customer Return split per carrier."

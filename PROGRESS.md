@@ -3,7 +3,7 @@
 ## Status
 - **Current phase:** 7. User-facing chat agent (Phase 6 sign-off still pending)
 - **State:** awaiting validation
-- **Last updated:** 2026-10-12
+- **Last updated:** 2026-10-22
 
 ## Phases
 
@@ -256,3 +256,67 @@ Notes:
 - Load does not remove records of tables that were loaded and later excluded or dropped. Delete those by hand (`DELETE FROM rag.embeddings WHERE source = …`).
 - Re-introspection does not remove `rag.tables` rows for tables dropped from the source. Delete those by hand for now.
 - Docker Desktop has about 8 GB RAM, below Langfuse's recommended 16 GiB. It runs for now; raise it if Langfuse or ClickHouse get OOM-killed.
+
+### Eval accuracy (wms3pl eval)
+
+Source plan: `C:\Users\Admin\.claude\plans\what-are-the-best-compiled-locket.md` (Phase A: fix the ruler; Phase B: fix the agent).
+Current scope: `C:\Users\Admin\.claude\plans\c-users-admin-claude-plans-what-are-the-dreamy-clock.md` (Phase A code-only).
+Baseline run: `eval-out/post-fk-20261022-130939.jsonl` (167/226 pass, 5 near). All eval runs are done by the user.
+
+#### Phase A: measurement
+
+- [x] A1a temperature 0 on assistant (`internal/sqlingest/agents.go` NewAssistant)
+- [x] A1b `-merge a.jsonl,b.jsonl,c.jsonl`: pass@all/any/majority + flip list (`cmd/eval/main.go`)
+- [ ] A2 feed adjudication back into YAML: needs human review; blocked, source `eval-out/adjudication.json` gone
+- [x] A3 NEAR diffs: `diff` field in JSONL + `near:` section in summary (`cmd/eval/main.go`)
+- [ ] A4 fix 9 scorer false-fails: blocked, `eval-out/adjudication.json` gone; use A3 NEAR diffs as new source
+- [x] A5 `-platform-ruler` honours `alt_sql` (`cmd/eval/main.go` runCase)
+- [ ] A6 full-suite gold audit (judge prompt, question+gold mode): needs human review; `eval-out/adjudicate/judge-prompt.md` gone
+- [ ] A7 ambiguity policy: tag `ambiguous: true` + alt_sql per interpretation: needs human review
+- [x] A8 `-check`: alt_sql must differ from gold, alt row range, no clock reads (CURRENT_DATE/now()/'today'…); explicit LIMIT allowed per yaml ROW-CAP RULE (`cmd/eval/main.go`)
+- [x] Opus review fixes: diffRows reuses score's columns (implied constants skipped), platform miss reports expected_sql reason, `-merge` rejects empty path
+- [x] Tests for A1b/A3/A5/A8 in `cmd/eval/eval_test.go`; `go build ./... && go test ./...` green
+
+#### User runs after Phase A code (Claude reports tokens, $ cost, projected full-run cost)
+
+- [x] `go run ./cmd/eval -check`: 226 cases, 0 bad (offline)
+- [x] `go run ./cmd/eval -rescore eval-out/post-fk-20261022-130939.jsonl -label rescore-postfk`: 167/226 pass, 5 near. s1-089/s1-102 = NULL vs label text (scorer false-fail, A4 input); s3-001/015/017 = agent returned extra rows (offline)
+- [x] `go run ./cmd/eval -merge eval-out/pre-fk-20261022-130327.jsonl,eval-out/post-fk-20261022-130939.jsonl` (expect ~24 flips): got pass@all=153 pass@any=177 flips=24 (offline, no LLM)
+- [x] Temperature-0 noise check, s3 tier x2 (`s3-t0a-20261022-161855`, `s3-t0b-20261022-162002`): 1 flip (s3-017) vs 4/17 before; pass 7 and 8/17; $0.118 + $0.121
+- [x] One full run at temperature 0 as new baseline: `eval-out/t0-baseline-20261022-162837.jsonl`. 153/226 pass (68%), 5 near, 0 agent errors. Tokens: 4,541,527 prompt + 217,425 output, 754 model calls. Cost $0.81 ($0.0036/turn). vs post-fk (167): pass@all=146, pass@any=174, 28 flips (21 lost, 7 won). Net -14 exceeds the ~±5 expected from 24-28 random flips, so either post-fk was a lucky draw or temp 0 hurts; a second t0 run ($0.81) settles which. Lost: s0-002/010/012, s1-014/017/037/040/041/045/054/081/113/120, s2-012/014/023/024/025/034/036, s4-014. Won: s0-041, s1-067/105, s2-010/017/033, s3-013.
+- [x] Second t0 run: `eval-out/t0-b-20261022-163519.jsonl`. 162/226 pass (72%), 5 near, 0 agent errors. Tokens: 4,620,695 prompt + 222,461 output. Cost $0.83. t0a vs t0b: pass@all=146, pass@any=169, 23 flips (7 lost, 16 won). **Temperature 0 does not reduce noise** at full scale (23 flips vs 24-28 at default temp); the earlier s3-only 1-flip result was a small sample. Either the endpoint ignores `temperature` or the model is nondeterministic anyway. Single-run deltas under ~±10 are noise.
+- [x] **Phase B baseline = 3-run majority** over post-fk + t0a + t0b: majority=161, pass@all=142, pass@any=179, 37 flips across 3 runs. Judge a Phase B change by 3 runs (~$2.50) vs this majority.
+
+#### Never-pass analysis (3 runs, 2026-10-22, offline)
+- 47 cases fail in all 3 runs (s0 6, s1 13, s2 11, s3 9, s4 8; 2 ambiguous). 142 always pass, 37 flip.
+- Scorer matches columns by name then by values, so renames are free; the 47 are real value differences, not naming. 4 are NEAR scorer false-fails (s1-089, s1-102, s3-001, s3-015), A4 input.
+- Dominant cause is business-definition mismatch, not SQL mechanics: gold defines "active"/"sellable" as active_flag AND the table's status column (sku_status vs product_status, mapping_status...), agent picks one or the other or a different column (sku_type). 2 of 47 have SQL errors, 0 agent errors.
+- active_flag alone is not the lever: gold uses it in 189/226; agent omits it in 64/196 failing run-cases but also in 111/482 passing ones (it is true on every row in many tables).
+- Knowledge base state: 24 tables loaded with docs, 238 glossary entries, **0 qa_pairs**. The approved-pairs channel has never been exercised on wms3pl.
+- Expected yield: B1 lint/B3/B5 attack mechanics and will likely land inside the ±10 noise band. Larger levers: tenant conventions (status semantics per table) into glossary/docs and loaded qa_pairs for the join-heavy tiers.
+
+#### Business-definition fixes (2026-10-22)
+Plan: `C:\Users\Admin\.claude\plans\can-we-fix-the-vectorized-pnueli.md`.
+- [x] `maxText` 50 → 120 (`internal/sqlingest/schema.go`); `-shortcut` prints mean tables dropped per card (9.40 → 9.56, budget unchanged).
+- [x] 9 business-rule leads in `docker/wms3pl-doc-fixes.sql` (active client, delivery_result, dispatched = status in dispatched/in transit/delivered/closed, shipment facts in public.shipment); applied to vectors_wms and re-embedded.
+- [x] Gold corrected in place, no notes: s1-026, s1-036, s2-013, s4-002, s0-041, s4-005 (question); s1-038, s2-031, s3-008, s4-001, s4-011 (SQL); s3-009 (alt_sql + ambiguous). `-check` 0 bad. Opus review: 2 conflicts found and fixed.
+- [x] Baseline rescored on corrected gold (offline): majority 162, pass@all 143.
+- [x] 3 runs `def-a/b/c`: 161, 162, 160 pass. Majority **162 (+0)**, pass@all 141, flips 39. Tokens 5.54M/4.93M/4.84M prompt, 233k/218k/214k output; cost $0.97 + $0.87 + $0.85 = $2.69 (~$0.90/run, +10% vs before from longer descriptions).
+  - Targeted 15 cases: majority 0 → 5 (s0-023, s1-107, s1-114, s1-013, s1-015).
+  - Gold-edited: +2 (s1-036, s2-013), -1 (s3-009).
+  - Rest: -6. Always-pass cases now failing majority: s0-020 (3/3 now use sales_order_line.line_status), s3-006 (3/3 drop on_hand_qty), s1-073 (2/3 add status <> 'cancelled'), s1-049, s2-022, s3-009.
+  - Not accepted yet: gain on targeted cases is cancelled by regressions. Next: isolate maxText vs leads (revert maxText to 50, keep leads, 3 runs ~$2.50).
+- [x] Isolation: `maxText` back to 50; the 9 leads shortened to ≤48 chars (long leads stripped from vectors_wms, short applied, re-embedded). 3 runs `iso-a/b/c`: 169, 163, 159. Majority **169 (+7 vs 162)**, pass@all 146 (+3), flips 30. Tokens 4.41M/4.78M/4.66M prompt, 221k/221k/225k output; cost $0.79 + $0.85 + $0.83 = $2.48.
+  - Long descriptions caused the def-run regressions: all 6 pass again; only s2-018 (always-pass) now fails majority.
+  - Short rules are too terse: targeted 0 → 1 (s1-114 only); s0-023, s1-107, s1-013, s1-015 lost again.
+  - Gold-edited +2 (s1-036, s2-013). Rest +4 net (11 won, 7 lost, mostly known flippers).
+  - +7 is below the ~10 noise bar: likely real but unproven. Current working tree = this config.
+  - Session eval spend: $6.81 (t0 ×2 $1.64, def ×3 $2.69, iso ×3 $2.48).
+
+#### Phase B: agent (baseline: 3-run majority 161/226; accept a change only if its 3-run majority beats 161 by more than the flip noise, ~10)
+
+- [ ] B1 deterministic SQL lint in `runSQL` (`internal/sqlingest/tools.go`)
+- [ ] B2 post-run self-check model call (eval-only flag first)
+- [ ] B3 raise `maxText` 50 → ~200 for descriptions (`internal/sqlingest/schema.go`)
+- [ ] B4 log `dropped` per case; cap FK-hop tables if dropped > 0 on failures
+- [ ] B5 sweep `maxExampleDist` 0.2/0.3/0.4 (`internal/sqlingest/schema.go`)

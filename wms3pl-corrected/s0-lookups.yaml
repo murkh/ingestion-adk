@@ -982,7 +982,7 @@ queries:
   - id: "wms3pl-s0-041"
     tier: S0
     tenant: wms3pl
-    question: "Which dispatched active shipments are missing an inventory transaction reference?"
+    question: "Which active shipments still in 'dispatched' status are missing an inventory transaction reference?"
     ground_truth_sql: |
       SELECT shipment_no,
              inventory_transaction_id

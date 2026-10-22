@@ -76,17 +76,6 @@ queries:
         AND cm.active_flag
       GROUP BY cm.company_name
       ORDER BY warehouse_count DESC, client_name;
-    alt_sql:
-      - |
-        SELECT cm.company_name AS client_name,
-               COUNT(DISTINCT cwc.warehouse_id) AS warehouse_count
-        FROM company_warehouse_config cwc
-        JOIN company_master cm ON cm.company_id = cwc.company_id
-        WHERE cwc.mapping_status = 'active'
-          AND cwc.active_flag
-          AND cm.active_flag
-        GROUP BY cm.company_name
-        ORDER BY warehouse_count DESC, client_name
     ambiguous: true
     original_sql: |
       SELECT cm.company_name AS client_name,
@@ -473,7 +462,7 @@ queries:
   - id: "wms3pl-s2-013"
     tier: S2
     tenant: wms3pl
-    question: "Show inventory quantity and value by active client."
+    question: "Show available inventory quantity and value by active client."
     original_question: "Show active inventory quantity and value by client."
     ground_truth_sql: |
       SELECT cm.company_name AS client_name,
@@ -982,7 +971,9 @@ queries:
       JOIN shipment s ON s.packing_id = pk.packing_id
       WHERE pk.active_flag
         AND s.active_flag
+        AND pk.packing_status = 'completed'
         AND pk.packing_end_time IS NOT NULL
+        AND s.shipment_status IN ('dispatched', 'in transit', 'delivered', 'closed')
         AND s.dispatch_date_time IS NOT NULL
         AND s.dispatch_date_time - pk.packing_end_time > INTERVAL '2 hours';
     original_sql: |
@@ -1000,11 +991,6 @@ queries:
         AND s.dispatch_date_time - pk.packing_end_time > INTERVAL '2 hours'
       ORDER BY dispatch_wait_hours DESC, pk.packing_no
       LIMIT 5000;
-    correction_note: |
-      ROW-CAP: the natural answer is 26,041 packing/shipment rows, over the 10,000 guardrail
-      cap; the original forced LIMIT 5000, so a correct full answer could never match 5,000
-      rows. Reshaped to one summary row (count 26,041, avg 15.9 h, max 39.4 h) and the question
-      reworded to ask for it. 5,000 -> 1 row.
     key_columns: [waiting_order_count, avg_wait_hours, max_wait_hours]
     expected_row_count_range: [1, 1]
     notes: "TC-188. Dock-wait exception."

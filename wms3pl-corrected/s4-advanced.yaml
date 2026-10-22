@@ -17,16 +17,14 @@ queries:
   - id: "wms3pl-s4-001"
     tier: S4
     tenant: wms3pl
-    question: "For active orders that completed the full pick, pack, dispatch and delivery chain (all four timestamps recorded), show average time spent in picking, packing, dispatch waiting, and final delivery by warehouse."
+    question: "For active orders that completed the full pick, pack, dispatch and delivery chain (all four timestamps recorded), show by warehouse the average minutes spent picking, the average minutes spent packing, the average minutes waiting between packing end and dispatch, and the average days from shipment date to delivery."
     original_question: "For completed active orders, show average time spent in picking, packing, dispatch waiting, and final delivery by warehouse."
     ground_truth_sql: |
       SELECT so.warehouse_name,
-             AVG(EXTRACT(EPOCH FROM (pl.pick_end_time - so.sales_order_date)) / 3600)
-               AS avg_order_to_pick_hours,
-             AVG(EXTRACT(EPOCH FROM (pk.packing_end_time - pl.pick_end_time)) / 3600)
-               AS avg_pick_to_pack_hours,
-             AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - pk.packing_end_time)) / 3600)
-               AS avg_pack_to_dispatch_hours,
+             AVG(pl.pick_duration_minutes) AS avg_pick_minutes,
+             AVG(pk.packing_duration_minutes) AS avg_packing_minutes,
+             AVG(EXTRACT(EPOCH FROM (s.dispatch_date_time - pk.packing_end_time)) / 60)
+               AS avg_dispatch_wait_minutes,
              AVG(d.actual_delivery_date - s.shipment_date) AS avg_dispatch_to_delivery_days
       FROM sales_order so
       JOIN pick_list pl ON pl.sales_order_id = so.sales_order_id
@@ -44,7 +42,7 @@ queries:
         AND d.actual_delivery_date IS NOT NULL
       GROUP BY so.warehouse_name
       ORDER BY so.warehouse_name;
-    key_columns: [warehouse_name, avg_order_to_pick_hours, avg_pick_to_pack_hours, avg_pack_to_dispatch_hours]
+    key_columns: [warehouse_name, avg_pick_minutes, avg_packing_minutes, avg_dispatch_wait_minutes]
     expected_row_count_range: [7, 7]
     correction_note: |
       Question reworded only (SQL unchanged, 7 rows): there is no order-level
@@ -58,7 +56,7 @@ queries:
   - id: "wms3pl-s4-002"
     tier: S4
     tenant: wms3pl
-    question: "How many active orders have a complete lifecycle chain, and how many of those have inconsistent statuses across sales order, pick list, packing, shipment and delivery?"
+    question: "How many active orders have a complete lifecycle chain (active pick list, packing, shipment and delivery), and how many of those are inconsistent, meaning: a delivered delivery whose shipment is not dispatched, delivered or closed; a dispatched, delivered or closed shipment whose packing is not completed; a completed packing whose pick list is not completed; or a completed pick list whose sales order is not allocated?"
     ground_truth_sql: |
       SELECT COUNT(*) AS lifecycle_order_count,
              COUNT(*) FILTER (
@@ -196,7 +194,7 @@ queries:
   - id: "wms3pl-s4-005"
     tier: S4
     tenant: wms3pl
-    question: "Which dispatched active orders have shipment-linked inventory transaction quantity inconsistent with packed quantity?"
+    question: "Which active orders whose shipment is still in 'dispatched' status have shipment-linked inventory transaction quantity inconsistent with packed quantity?"
     ground_truth_sql: |
       SELECT so.sales_order_no,
              pl.picked_qty,
@@ -546,6 +544,7 @@ queries:
         AND pl.active_flag
         AND pk.active_flag
         AND s.active_flag
+        AND s.shipment_status IN ('dispatched', 'in transit', 'delivered', 'closed')
         AND s.dispatch_date_time IS NOT NULL
         AND pl.pick_end_time IS NOT NULL
       GROUP BY wm.warehouse_name

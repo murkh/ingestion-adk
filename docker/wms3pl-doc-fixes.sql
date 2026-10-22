@@ -26,8 +26,32 @@ INSERT INTO fix (tbl, col, lead) VALUES
   ('public.shipment', 'service_type', 'Service tier, not the carrier.'),
   ('public.product_master', 'cartons_per_pallet', 'Units/pallet=units_per_box*boxes_per_carton*this'),
   ('public.sku_master', 'case_quantity', 'Units per case; not for units/pallet.');
+INSERT INTO fix (tbl, col, lead) VALUES
+  ('public.company_master', 'status', 'Active client: also company_type = ''client''.'),
+  ('public.company_master', 'company_type', '''client'' = 3PL tenant; ''operator'' = the 3PL.'),
+  ('public.delivery', 'delivery_result', 'Outcome: failed/delivered counts and rates.'),
+  ('public.delivery', 'delivery_status', 'Workflow only; for outcomes use delivery_result.'),
+  ('public.shipment', 'shipment_status', 'Dispatch=dispatched,in transit,delivered,closed'),
+  ('public.shipment', 'dispatch_date_time', 'Set on every row; not a dispatched test.'),
+  ('public.sales_order', 'shipment_status', 'Order-level flag; shipment facts: see shipment.'),
+  ('public.sales_order', 'total_amount', 'Order value, not shipment.shipment_value.'),
+  ('public.shipment', NULL, 'Use for shipment counts, carriers and values.');
 INSERT INTO fix VALUES
   ('public.company_warehouse_config', 'dedicated_storage', 'Use for ''dedicated storage'' (true = dedicated).', true);
+-- active_flag: the describer's 23 wordings contradicted each other. Live counts (2026-10-22): true on every
+-- row in 17 tables; false only on cancelled/blocked/inactive rows in 5; no status column at all in one.
+INSERT INTO fix (tbl, col, lead, replace)
+SELECT 'public.' || t, 'active_flag', 'Always true; filtering on it changes nothing.', true
+FROM unnest(ARRAY['asn', 'carrier_master', 'delivery', 'grn', 'inventory_master', 'location_master', 'packing',
+  'pick_list', 'product_master', 'product_warehouse_config', 'purchase_order', 'purchase_order_line', 'returns',
+  'sku_master', 'stock_adjustment', 'vendor_master', 'warehouse_master']) t;
+INSERT INTO fix VALUES
+  ('public.company_master', 'active_flag', 'Soft-delete: false = status inactive. Keep true.', true),
+  ('public.customer_master', 'active_flag', 'Soft-delete: false = blocked/inactive; keep true', true),
+  ('public.sales_order', 'active_flag', 'Soft-delete: false = cancelled order. Keep true.', true),
+  ('public.sales_order_line', 'active_flag', 'Soft-delete: false = cancelled line. Keep true.', true),
+  ('public.shipment', 'active_flag', 'Soft-delete: false = cancelled. Keep true.', true),
+  ('public.company_warehouse_config', 'active_flag', 'Soft-delete; no status column. Keep true.', true);
 
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM fix WHERE length(lead) > 48) THEN RAISE EXCEPTION 'lead over 48 chars'; END IF;

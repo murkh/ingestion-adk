@@ -203,7 +203,8 @@ func contentText(c *genai.Content) string {
 }
 
 // renderTable is the compact schema text the chat assistant reads: one header line, one line per column
-// with type, keys, coded values and description. No samples, defaults or nullability.
+// with type, keys, coded values (with row counts, so a constant or near-constant column shows as such) and
+// description. No samples, defaults or nullability.
 func renderTable(info store.TableInfo, doc *store.TableDoc) string {
 	desc := info.Comment
 	colDesc := map[string]string{}
@@ -239,7 +240,7 @@ func renderTable(info store.TableInfo, doc *store.TableDoc) string {
 		if len(c.Values) > 0 {
 			var vals []string
 			for _, v := range c.Values[:min(len(c.Values), maxValues)] {
-				vals = append(vals, "'"+trunc(v.Value)+"'")
+				vals = append(vals, fmt.Sprintf("'%s' ×%d", trunc(v.Value), v.Count))
 			}
 			if n := len(c.Values) - len(vals); n > 0 {
 				vals = append(vals, fmt.Sprintf("… %d more", n))

@@ -58,13 +58,13 @@ func TestPruneHistory(t *testing.T) {
 func TestRenderTable(t *testing.T) {
 	var many []store.Value
 	for i := range 22 {
-		many = append(many, store.Value{Value: fmt.Sprint(i)})
+		many = append(many, store.Value{Value: fmt.Sprint(i), Count: int64(100 - i)})
 	}
 	info := store.TableInfo{Schema: "wms", Table: "orders", Comment: "db comment", RowEstimate: 2100,
 		Columns: []store.Column{
 			{Name: "id", Type: "bigint"},
 			{Name: "cust_id", Type: "integer", Comment: "customer"},
-			{Name: "status", Type: "text", Values: []store.Value{{Value: "A"}, {Value: strings.Repeat("x", 60)}}},
+			{Name: "status", Type: "text", Values: []store.Value{{Value: "A", Count: 2000}, {Value: strings.Repeat("x", 60), Count: 100}}},
 			{Name: "zone", Type: "integer", Values: many},
 		},
 		PrimaryKey:  []string{"id"},
@@ -77,8 +77,8 @@ func TestRenderTable(t *testing.T) {
 	want := "wms.orders (~2100 rows) — Customer orders.\n" +
 		"- id (bigint, PK)\n" +
 		"- cust_id (integer, FK -> wms.customers.id) — customer\n" +
-		"- status (text) [Values: 'A', '" + strings.Repeat("x", 49) + "…'] — " + strings.Repeat("long ", 9) + "long…\n" +
-		"- zone (integer) [Values: '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', … 2 more]"
+		"- status (text) [Values: 'A' ×2000, '" + strings.Repeat("x", 49) + "…' ×100] — " + strings.Repeat("long ", 9) + "long…\n" +
+		"- zone (integer) [Values: '0' ×100, '1' ×99, '2' ×98, '3' ×97, '4' ×96, '5' ×95, '6' ×94, '7' ×93, '8' ×92, '9' ×91, '10' ×90, '11' ×89, '12' ×88, '13' ×87, '14' ×86, '15' ×85, '16' ×84, '17' ×83, '18' ×82, '19' ×81, … 2 more]"
 	if got := renderTable(info, doc); got != want {
 		t.Errorf("renderTable =\n%s\nwant\n%s", got, want)
 	}

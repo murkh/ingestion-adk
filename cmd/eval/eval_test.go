@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -170,5 +171,54 @@ func TestCanon(t *testing.T) {
 	}
 	if canon(nil) != "\x00NULL" {
 		t.Error("nil")
+	}
+}
+
+func TestMerge(t *testing.T) {
+	yes, no := true, false
+	run := func(a, b, c *bool) map[string]result {
+		return map[string]result{"a/1": {Pass: a}, "b/1": {Pass: b}, "c/1": {Pass: c}, "u/1": {}}
+	}
+	got, err := merge([]map[string]result{run(&yes, &yes, &no), run(&yes, &no, &no), run(&yes, &no, &no)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got["a/1"] != 3 || got["b/1"] != 1 || got["c/1"] != 0 {
+		t.Errorf("merge = %v, want a/1=3 b/1=1 c/1=0 and the unscored key skipped", got)
+	}
+	other := map[string]result{"a/1": {Pass: &yes}, "b/1": {Pass: &yes}, "x/1": {Pass: &yes}}
+	if _, err := merge([]map[string]result{run(&yes, &yes, &no), other}); err == nil {
+		t.Error("merge: want error for differing key sets")
+	}
+}
+
+func TestDiffRows(t *testing.T) {
+	gold := rows([]string{"wh", "n"}, []string{"A", "3"}, []string{"B", "5"}, []string{"C", "7"})
+	pred := rows([]string{"w", "n"}, []string{"A", "3"}, []string{"B", "6"}, []string{"D", "7"})
+	s := score(pred, gold, nil)
+	got := diffRows(pred, gold, s.pi, s.gi)
+	want := []string{"- B | 5.00", "- C | 7.00", "+ B | 6.00", "+ D | 7.00"}
+	if !slices.Equal(got, want) {
+		t.Errorf("diffRows = %q, want %q", got, want)
+	}
+	// An implied constant gold column is skipped by score, so the diff shows only the real extra row.
+	flagged := rows([]string{"wh", "active"}, []string{"A", "Y"}, []string{"B", "Y"})
+	pred = rows([]string{"wh"}, []string{"A"}, []string{"B"}, []string{"C"})
+	s = score(pred, flagged, nil)
+	if got := diffRows(pred, flagged, s.pi, s.gi); !slices.Equal(got, []string{"+ C"}) {
+		t.Errorf("diffRows with implied column = %q, want [+ C]", got)
+	}
+}
+
+func TestUnpinned(t *testing.T) {
+	for _, q := range []string{"select CURRENT_DATE", "where d < now()", "where ts > localtimestamp", "where d = 'today'::date"} {
+		if !unpinned.MatchString(q) {
+			t.Errorf("unpinned misses %q", q)
+		}
+	}
+	for _, q := range []string{"where d = DATE '2026-01-01'", "select current_dates_col", "order by n LIMIT 10", "select snow(x)"} {
+		if unpinned.MatchString(q) {
+			t.Errorf("unpinned hits %q", q)
+		}
 	}
 }

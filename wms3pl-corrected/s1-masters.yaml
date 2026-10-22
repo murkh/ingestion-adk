@@ -122,14 +122,6 @@ queries:
         AND active_flag
       GROUP BY warehouse_type
       ORDER BY warehouse_count DESC, warehouse_type;
-    alt_sql:
-      - |
-        SELECT warehouse_type,
-               COUNT(*) AS warehouse_count
-        FROM warehouse_master
-        WHERE active_flag
-        GROUP BY warehouse_type
-        ORDER BY warehouse_count DESC, warehouse_type
     ambiguous: true
     original_sql: |
       SELECT warehouse_type,
@@ -782,7 +774,7 @@ queries:
   - id: "wms3pl-s1-026"
     tier: S1
     tenant: wms3pl
-    question: "List active SKUs whose unit margin (selling price minus purchase price) is negative."
+    question: "List active products (product master) whose unit margin (selling price minus purchase price) is negative."
     original_question: "List active SKUs with a negative unit margin."
     ground_truth_sql: |
       SELECT sku_code,
@@ -1103,7 +1095,7 @@ queries:
   - id: "wms3pl-s1-036"
     tier: S1
     tenant: wms3pl
-    question: "Rank all clients by their number of active product SKUs, highest first."
+    question: "Rank all clients by their number of active products (product master), highest first."
     original_question: "Which clients own the largest number of active product SKUs?"
     ground_truth_sql: |
       SELECT company_name AS client_name,
@@ -1191,7 +1183,7 @@ queries:
   - id: "wms3pl-s1-038"
     tier: S1
     tenant: wms3pl
-    question: "Which active SKU has the highest calculated units per pallet?"
+    question: "Which active products (product master) have the highest calculated units per pallet? Return every product tied for the highest."
     ground_truth_sql: |
       SELECT sku_code,
              product_name,
@@ -1202,8 +1194,12 @@ queries:
       FROM product_master
       WHERE product_status = 'active'
         AND active_flag
-      ORDER BY units_per_pallet DESC, sku_code
-      LIMIT 1;
+        AND units_per_box * boxes_per_carton * cartons_per_pallet = (
+              SELECT MAX(units_per_box * boxes_per_carton * cartons_per_pallet)
+              FROM product_master
+              WHERE product_status = 'active'
+                AND active_flag)
+      ORDER BY sku_code;
     original_sql: |
       SELECT sku_code,
              product_name,
@@ -1218,9 +1214,9 @@ queries:
     correction_note: |
       Active rule: "active product" = product_status = 'active' AND active_flag.
       Original filtered active_flag only, which is true for all 1200 products and
-      so let in 174 product_status = 'inactive' (1026 active). Rows 1 -> 1.
+      so let in 174 product_status = 'inactive' (1026 active).
     key_columns: [sku_code, product_name, units_per_pallet]
-    expected_row_count_range: [1, 1]
+    expected_row_count_range: [4, 4]
     notes: "TC-068. Three-factor derived measure driving the superlative."
 
   - id: "wms3pl-s1-039"
