@@ -25,10 +25,15 @@ import (
 
 	"github.com/goccy/go-yaml"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model/openaimodel"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/telemetry"
 	"google.golang.org/genai"
 
 	"ingestion-adk/internal/sqlingest"
@@ -223,6 +228,17 @@ func main() {
 		return
 	}
 
+	// Exports ADK spans (model + tool calls) when OTEL_EXPORTER_OTLP_*ENDPOINT is set, e.g. to Langfuse.
+	tel, err := telemetry.New(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tel.SetGlobalOtelProviders()
+	defer func() {
+		if err := tel.Shutdown(ctx); err != nil {
+			log.Fatal(err)
+		}
+	}()
 	r, err := runner.New(runner.Config{AppName: "eval", Agent: assistant, SessionService: session.InMemoryService(), AutoCreateSession: true})
 	if err != nil {
 		log.Fatal(err)
@@ -357,6 +373,14 @@ var answerSQL = regexp.MustCompile("(?is)```sql\\s*\\n(.*?)```")
 func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	// One root span per turn: one Langfuse trace named by case id, turns of a case grouped as a session.
+	ctx, span := otel.Tracer("eval").Start(ctx, sessionID, trace.WithAttributes(
+		attribute.String("langfuse.trace.name", sessionID),
+		attribute.String("langfuse.session.id", sessionID),
+		attribute.StringSlice("langfuse.trace.tags", []string{"eval"}),
+		attribute.String("langfuse.trace.input", q),
+	))
+	defer span.End()
 	res := result{Question: q, Tools: []string{}}
 	sqlByCall := map[string]string{}
 	final := false
@@ -403,6 +427,10 @@ func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result 
 		res.SQL, res.SQLSource = strings.TrimSpace(m[1]), "answer"
 	}
 	res.Secs = time.Since(start).Seconds()
+	span.SetAttributes(attribute.String("langfuse.trace.output", res.Answer))
+	if res.AgentError != "" {
+		span.SetStatus(codes.Error, res.AgentError)
+	}
 	return res
 }
 
