@@ -249,6 +249,7 @@ Notes:
 - **2026-10-12: One combined chat agent (deviation).** The plan had separate text-to-SQL and doc-RAG agents. The user chose one `assistant` agent so that mixed questions work from a single entry point. Chat lives in ADK `/ui/` only, with no `pg_trgm` value lookup (the agent uses `run_sql` ILIKE); add one if misspelled names fail.
 - **2026-10-12: BGE prefix and kinds live in `store`.** `store.QueryPrefix` and `store.Kinds` replace the `review` constants now that both `/review/search` and `search_knowledge` need them.
 - **2026-10-12: Agents need a tool-calling LLM.** `google.gemma-3-12b-it` on the Bedrock endpoint emits `tool_code` text instead of tool calls, so every tool-using agent stalls after its first turn. `zai.glm-4.7` works.
+- **2026-10-25: BIRD mini-dev as a second eval set.** `bird/setup.sh questions` writes 500 PG cases as JSONL (tags = difficulty, db_id), in two variants: `bird.jsonl` (no hint) and `bird-evidence.jsonl` (BIRD's `evidence` appended as `Hint:`; this is the leaderboard setting). `bird/setup.sh restore <BIRD_dev.sql>` loads all 11 DBs (75 tables, one `public` schema) into DB `bird` with vector DB `vectors_bird`. The restore is manual like wms3pl's, so `docker compose down -v` wipes it. Gold SQL is unaudited.
 
 ## Open questions / blockers
 - No delete button for doc sources: `DELETE FROM rag.embeddings WHERE kind = 'doc_chunk' AND source = …`.

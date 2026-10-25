@@ -17,6 +17,8 @@ docker compose up -d            # pgvector, TEI (downloads the model on first st
 go run ./cmd/server web api webui review
 ```
 
+On Apple Silicon, TEI can run natively on Metal instead of in Docker. Start only the DB with `docker compose up -d pgvector`, then run `brew install text-embeddings-inference && text-embeddings-router --model-id BAAI/bge-small-en-v1.5 --port 8081 --hostname 127.0.0.1`. It keeps the same URL and `.env`.
+
 Tracing is optional. To enable it, run `docker compose --profile langfuse up -d` and uncomment the `LANGFUSE_URL` / `OTEL_*` lines in `.env`.
 
 | URL | What |
