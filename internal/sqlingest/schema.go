@@ -2,6 +2,7 @@ package sqlingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,8 +17,11 @@ import (
 )
 
 const (
-	maxText   = 50 // longer values and descriptions are cut in rendered schema text
-	maxValues = 20 // low-cardinality values listed per column
+	maxText   = 50  // longer values and descriptions are cut in rendered schema text
+	maxValues = 20  // low-cardinality values listed per column
+	maxCell   = 200 // run_sql cells longer than this are cut before the agent sees them
+
+	maxRequestTokens = 150000 // per-request budget, leaves room for output within the 262k window
 
 	cardSearchK  = 20
 	cardTables   = 5 // tables from search hits, before one FK hop
@@ -180,6 +184,66 @@ func pruneHistory(contents []*genai.Content) []*genai.Content {
 	return out
 }
 
+// budgetRequest is a BeforeModelCallback that keeps one request under the context window: when the
+// estimated size exceeds maxRequestTokens, the oldest tool outputs are stubbed until it fits.
+func budgetRequest(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+	max := maxRequestTokens
+	if req.Config != nil && req.Config.SystemInstruction != nil {
+		b, err := json.Marshal(req.Config.SystemInstruction)
+		if err != nil {
+			return nil, err
+		}
+		max -= len(b) / 4
+	}
+	out, err := budgetHistory(req.Contents, max)
+	if err != nil {
+		return nil, err
+	}
+	req.Contents = out
+	return nil, nil
+}
+
+// budgetHistory returns contents under maxTokens, replacing the oldest function responses with a stub
+// (ID and name kept) until they fit; it errors if nothing is left to stub. The input and its contents are
+// not modified.
+func budgetHistory(contents []*genai.Content, maxTokens int) ([]*genai.Content, error) {
+	out := slices.Clone(contents)
+	for i := range out {
+		// ponytail: bytes/4 token estimate; calibrate with UsageMetadata prompt tokens if pruning fires early or late.
+		b, err := json.Marshal(out)
+		if err != nil {
+			return nil, err
+		}
+		if len(b)/4 <= maxTokens {
+			return out, nil
+		}
+		c := out[i]
+		if c == nil {
+			continue
+		}
+		parts := slices.Clone(c.Parts)
+		changed := false
+		for j, p := range parts {
+			if r := p.FunctionResponse; r != nil && r.Response["pruned"] == nil {
+				parts[j] = &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: r.ID, Name: r.Name,
+					Response: map[string]any{"pruned": "earlier tool output omitted"}}}
+				changed = true
+			}
+		}
+		if changed {
+			out[i] = &genai.Content{Role: c.Role, Parts: parts}
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	if len(b)/4 > maxTokens {
+		return nil, fmt.Errorf("request is ~%d tokens, over the %d budget, with no tool output left to prune", len(b)/4, maxTokens)
+	}
+	return out, nil
+}
+
 // lastUserText returns the index of the latest user-role content with text (tool responses are user-role
 // but carry no text), or -1.
 func lastUserText(contents []*genai.Content) int {
@@ -290,10 +354,13 @@ func tableContext(ctx context.Context, st *store.Store, info store.TableInfo, do
 }
 
 // trunc cuts s to maxText runes, marking the cut with "…".
-func trunc(s string) string {
+func trunc(s string) string { return truncTo(s, maxText) }
+
+// truncTo collapses whitespace in s and cuts it to n runes, marking the cut with "…".
+func truncTo(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if r := []rune(s); len(r) > maxText {
-		return string(r[:maxText-1]) + "…"
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-1]) + "…"
 	}
 	return s
 }

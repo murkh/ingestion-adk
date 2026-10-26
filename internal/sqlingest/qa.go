@@ -83,7 +83,8 @@ func newSubmitAgent[T any](llm model.LLM, t *Tools, name, desc, instr string, to
 	if err != nil {
 		return nil, err
 	}
-	return llmagent.New(llmagent.Config{Name: name, Description: desc, Model: llm, Instruction: instr, Tools: append(tools, submit)})
+	return llmagent.New(llmagent.Config{Name: name, Description: desc, Model: llm, Instruction: instr, Tools: append(tools, submit),
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{budgetRequest}})
 }
 
 // checkSQL is submit_sql's gate: the fixed SQL must run (same rules as run_sql).

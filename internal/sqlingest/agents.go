@@ -55,6 +55,8 @@ func NewExplorer(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Model:       llm,
 		Instruction: explorerInstruction,
 		Tools:       tools,
+
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{pruneRequest, budgetRequest},
 	})
 }
 
@@ -104,7 +106,7 @@ func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Model:                 llm,
 		Instruction:           assistantInstruction,
 		Tools:                 tools,
-		BeforeModelCallbacks:  []llmagent.BeforeModelCallback{t.seedContext, pruneRequest},
+		BeforeModelCallbacks:  []llmagent.BeforeModelCallback{t.seedContext, pruneRequest, budgetRequest},
 		AfterModelCallbacks:   []llmagent.AfterModelCallback{textToolCalls},
 		OnModelErrorCallbacks: []llmagent.OnModelErrorCallback{retryBadArgs(llm)},
 		GenerateContentConfig: &genai.GenerateContentConfig{Temperature: genai.Ptr(float32(0))},
@@ -271,6 +273,8 @@ func NewDescriber(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Model:       llm,
 		Instruction: describerInstruction,
 		Tools:       append(tools, submit),
+
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{budgetRequest},
 	})
 }
 

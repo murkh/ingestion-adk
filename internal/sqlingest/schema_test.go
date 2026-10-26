@@ -55,6 +55,48 @@ func TestPruneHistory(t *testing.T) {
 	}
 }
 
+func TestBudgetHistory(t *testing.T) {
+	resp := func(id string) *genai.Content {
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+			ID: id, Name: "run_sql", Response: map[string]any{"rows": strings.Repeat("x", 4000)}}}}}
+	}
+	in := []*genai.Content{
+		genai.NewContentFromText("q", genai.RoleUser),
+		resp("c1"), resp("c2"), resp("c3"),
+	}
+	// three responses are ~3000 tokens; the budget fits two stubs plus one full response only
+	out, err := budgetHistory(in, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"c1", "c2"} {
+		if r := out[i+1].Parts[0].FunctionResponse; r.ID != id || r.Name != "run_sql" || r.Response["pruned"] == nil {
+			t.Errorf("response %s not stubbed: %+v", id, r)
+		}
+	}
+	if out[3] != in[3] {
+		t.Error("newest response should be kept once under budget")
+	}
+	if in[1].Parts[0].FunctionResponse.Response["rows"] == nil {
+		t.Error("input was mutated")
+	}
+	if out, err := budgetHistory(in, 100000); err != nil || out[1] != in[1] || out[3] != in[3] {
+		t.Errorf("under budget must be untouched: %v", err)
+	}
+	if _, err := budgetHistory([]*genai.Content{genai.NewContentFromText(strings.Repeat("x", 4000), genai.RoleUser)}, 100); err == nil {
+		t.Error("want error when only text exceeds the budget")
+	}
+}
+
+func TestTruncTo(t *testing.T) {
+	if got := truncTo("a  b\nc", 10); got != "a b c" {
+		t.Errorf("got %q", got)
+	}
+	if got := truncTo("abcdefghij", 5); got != "abcd…" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestRenderTable(t *testing.T) {
 	var many []store.Value
 	for i := range 22 {

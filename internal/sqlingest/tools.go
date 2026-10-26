@@ -341,7 +341,16 @@ func (t *Tools) runSQL(ctx agent.Context, a sqlArgs) (store.Rows, error) {
 	if err != nil {
 		return store.Rows{}, err
 	}
-	return runReadOnly(ctx, t.Src, scope, a.SQL)
+	rows, err := runReadOnly(ctx, t.Src, scope, a.SQL)
+	for _, r := range rows.Rows {
+		for i, v := range r {
+			if v != nil {
+				c := truncTo(*v, maxCell)
+				r[i] = &c
+			}
+		}
+	}
+	return rows, err
 }
 
 // Query runs sql like the run_sql tool does but returns every row (60s timeout), for callers outside
