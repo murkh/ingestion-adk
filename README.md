@@ -12,6 +12,7 @@ Go ingestion pipeline built on [Google ADK for Go](https://github.com/google/adk
 
 ## Run
 ```sh
+git config core.hooksPath .githooks   # pre-commit: caps Go files at 5000 tokens
 cp .env.example .env            # then set LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
 docker compose up -d            # pgvector, TEI (downloads the model on first start)
 go run ./cmd/server web api webui review

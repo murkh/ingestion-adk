@@ -1,0 +1,24 @@
+#!/bin/sh
+# Reject staged Go files over 5000 tokens (tokens = bytes/4). Tests and generated code are exempt.
+limit=5000
+bad=$(git diff --cached --name-only --diff-filter=ACMR -- '*.go' | while IFS= read -r f; do
+	case "$f" in *_test.go) continue ;; esac
+	git show ":$f" | grep -q '^// Code generated .* DO NOT EDIT\.$' && continue
+	t=$(($(git cat-file -s ":$f") / 4))
+	[ "$t" -gt "$limit" ] && echo "  $f (~$t tokens)"
+done)
+[ -z "$bad" ] && exit 0
+
+cat >&2 <<EOF
+pre-commit: Go files over $limit tokens (bytes/4):
+$bad
+
+Split each file before committing:
+  1. Split by concern into sibling files in the same package
+     (e.g. main.go -> flags.go, report.go, score.go). Same package = no import changes.
+  2. Move each type together with its methods; keep main()/entrypoints thin.
+  3. A cohesive subsystem with its own API moves to a new internal/<pkg> package.
+  4. Move matching tests alongside into <file>_test.go.
+  5. Re-stage (git add) and commit again. Do not bypass with --no-verify.
+EOF
+exit 1
