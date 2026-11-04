@@ -20,7 +20,7 @@ go run ./cmd/server web api webui review
 
 On Apple Silicon, TEI can run natively on Metal instead of in Docker. Start only the DB with `docker compose up -d pgvector`, then run `brew install text-embeddings-inference && text-embeddings-router --model-id BAAI/bge-small-en-v1.5 --port 8081 --hostname 127.0.0.1`. It keeps the same URL and `.env`.
 
-Tracing is optional. To enable it, run `docker compose --profile phoenix up -d` and uncomment the `PHOENIX_URL` / `OTEL_*` lines in `.env`.
+Tracing is optional. To enable it, run `docker compose --profile phoenix up -d` and uncomment the `PHOENIX_URL` / `OTEL_*` lines in `.env`. The `phoenix-seed` one-shot registers the `LLM_*` endpoint as Playground provider `bedrock-mantle` and every model it serves, priced from the public AWS price list; re-run with `docker compose --profile phoenix run --rm phoenix-seed`.
 
 | URL | What |
 |---|---|

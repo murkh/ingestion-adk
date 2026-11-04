@@ -37,8 +37,19 @@ services:
     ports: ["127.0.0.1:6006:6006"] # UI + OTLP/HTTP at /v1/traces
     environment:
       PHOENIX_WORKING_DIR: /mnt/data
+      PHOENIX_ENABLE_AUTH: "false" # local dev; v21 otherwise comes up with auth on
     volumes:
       - phoenix_data:/mnt/data
+
+  phoenix-seed: # one-shot: syncs bedrock-mantle provider + all its models with AWS list prices into Phoenix
+    image: python:3.13-alpine
+    profiles: [phoenix]
+    restart: "no"
+    depends_on: [phoenix]
+    env_file: .env
+    volumes:
+      - ./docker/phoenix/seed.py:/seed.py:ro
+    command: ["python", "/seed.py"]
 
 volumes:
   pgvector_data:
