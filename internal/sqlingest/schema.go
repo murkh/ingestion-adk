@@ -22,6 +22,10 @@ const (
 	maxCell   = 200 // run_sql cells longer than this are cut before the agent sees them
 
 	maxRequestTokens = 150000 // per-request budget, leaves room for output within the 262k window
+	// modeled on Anthropic's clear_tool_uses_20250919 context edit: above clearTrigger estimated prompt
+	// tokens (system instruction included) all but the newest clearKeep tool outputs are cleared.
+	clearTrigger = 30000
+	clearKeep    = 5
 
 	cardSearchK  = 20
 	cardTables   = 5 // tables from search hits, before one FK hop
@@ -172,8 +176,7 @@ func pruneHistory(contents []*genai.Content) []*genai.Content {
 		changed := false
 		for j, p := range parts {
 			if r := p.FunctionResponse; r != nil {
-				parts[j] = &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: r.ID, Name: r.Name,
-					Response: map[string]any{"pruned": "earlier tool output omitted"}}}
+				parts[j] = stub(r)
 				changed = true
 			}
 		}
@@ -184,23 +187,76 @@ func pruneHistory(contents []*genai.Content) []*genai.Content {
 	return out
 }
 
-// budgetRequest is a BeforeModelCallback that keeps one request under the context window: when the
-// estimated size exceeds maxRequestTokens, the oldest tool outputs are stubbed until it fits.
+// clearExclude lists tools whose output is never cleared: the assistant needs the schema text to write SQL.
+var clearExclude = []string{"describe_table"}
+
+// stub is the placeholder for an omitted tool output; it keeps the call ID and name.
+func stub(r *genai.FunctionResponse) *genai.Part {
+	return &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: r.ID, Name: r.Name,
+		Response: map[string]any{"pruned": "earlier tool output omitted"}}}
+}
+
+// budgetRequest is a BeforeModelCallback that keeps one request small. First clearToolUses drops older
+// tool outputs once the estimate passes clearTrigger; then, if the estimate still exceeds
+// maxRequestTokens, budgetHistory stubs the oldest remaining outputs until it fits.
 func budgetRequest(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	max := maxRequestTokens
+	sys := 0
 	if req.Config != nil && req.Config.SystemInstruction != nil {
 		b, err := json.Marshal(req.Config.SystemInstruction)
 		if err != nil {
 			return nil, err
 		}
-		max -= len(b) / 4
+		sys = len(b) / 4
 	}
-	out, err := budgetHistory(req.Contents, max)
+	out, err := clearToolUses(req.Contents, clearTrigger-sys, clearKeep, clearExclude)
+	if err != nil {
+		return nil, err
+	}
+	out, err = budgetHistory(out, maxRequestTokens-sys)
 	if err != nil {
 		return nil, err
 	}
 	req.Contents = out
 	return nil, nil
+}
+
+// clearToolUses mirrors Anthropic's clear_tool_uses_20250919 context edit (trigger, keep, exclude_tools,
+// clear_tool_inputs=false): when the estimate exceeds trigger, every function response older than the
+// newest keep ones is replaced with a stub; calls stay visible. Responses from tools in exclude and
+// already-stubbed ones are left alone and do not count toward keep. The input and its contents are not
+// modified.
+func clearToolUses(contents []*genai.Content, trigger, keep int, exclude []string) ([]*genai.Content, error) {
+	// ponytail: bytes/4 token estimate, same as budgetHistory.
+	b, err := json.Marshal(contents)
+	if err != nil {
+		return nil, err
+	}
+	if len(b)/4 <= trigger {
+		return contents, nil
+	}
+	out := slices.Clone(contents)
+	seen := 0
+	for i, c := range slices.Backward(out) {
+		if c == nil {
+			continue
+		}
+		parts := slices.Clone(c.Parts)
+		changed := false
+		for j, p := range slices.Backward(parts) {
+			r := p.FunctionResponse
+			if r == nil || r.Response["pruned"] != nil || slices.Contains(exclude, r.Name) {
+				continue
+			}
+			if seen++; seen > keep {
+				parts[j] = stub(r)
+				changed = true
+			}
+		}
+		if changed {
+			out[i] = &genai.Content{Role: c.Role, Parts: parts}
+		}
+	}
+	return out, nil
 }
 
 // budgetHistory returns contents under maxTokens, replacing the oldest function responses with a stub
@@ -225,8 +281,7 @@ func budgetHistory(contents []*genai.Content, maxTokens int) ([]*genai.Content, 
 		changed := false
 		for j, p := range parts {
 			if r := p.FunctionResponse; r != nil && r.Response["pruned"] == nil {
-				parts[j] = &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: r.ID, Name: r.Name,
-					Response: map[string]any{"pruned": "earlier tool output omitted"}}}
+				parts[j] = stub(r)
 				changed = true
 			}
 		}

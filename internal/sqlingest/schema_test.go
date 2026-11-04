@@ -88,6 +88,37 @@ func TestBudgetHistory(t *testing.T) {
 	}
 }
 
+func TestClearToolUses(t *testing.T) {
+	resp := func(id, name string) *genai.Content {
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+			ID: id, Name: name, Response: map[string]any{"rows": "lots"}}}}}
+	}
+	call := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "run_sql"}}}}
+	in := []*genai.Content{genai.NewContentFromText("q", genai.RoleUser), call, resp("d", "describe_table")}
+	for i := range 8 {
+		in = append(in, resp(fmt.Sprint("r", i), "run_sql"))
+	}
+	if out, err := clearToolUses(in, 100000, 5, clearExclude); err != nil || out[3] != in[3] {
+		t.Errorf("under trigger must be untouched: %v", err)
+	}
+	out, err := clearToolUses(in, 1, 5, clearExclude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 3; i < 11; i++ {
+		r := out[i].Parts[0].FunctionResponse
+		if stubbed := r.Response["pruned"] != nil; stubbed != (i < 6) || r.ID != fmt.Sprint("r", i-3) || r.Name != "run_sql" {
+			t.Errorf("content %d: stubbed=%v id=%s, want stubbed only for the 3 oldest", i, stubbed, r.ID)
+		}
+	}
+	if out[2] != in[2] || out[1] != in[1] || out[0] != in[0] {
+		t.Error("excluded response, calls and text must be kept as is")
+	}
+	if in[3].Parts[0].FunctionResponse.Response["rows"] == nil {
+		t.Error("input was mutated")
+	}
+}
+
 func TestTruncTo(t *testing.T) {
 	if got := truncTo("a  b\nc", 10); got != "a b c" {
 		t.Errorf("got %q", got)
