@@ -7,7 +7,7 @@ Go ingestion pipeline built on [Google ADK for Go](https://github.com/google/adk
 
 ## Prerequisites
 - Go 1.26+
-- Docker Desktop. Optional Langfuse tracing needs about 8 GB+ RAM (it recommends 16 GiB).
+- Docker Desktop.
 - An OpenAI-compatible Chat Completions endpoint whose model supports **tool calling** and **`response_format` json_schema**.
 
 ## Run
@@ -20,16 +20,16 @@ go run ./cmd/server web api webui review
 
 On Apple Silicon, TEI can run natively on Metal instead of in Docker. Start only the DB with `docker compose up -d pgvector`, then run `brew install text-embeddings-inference && text-embeddings-router --model-id BAAI/bge-small-en-v1.5 --port 8081 --hostname 127.0.0.1`. It keeps the same URL and `.env`.
 
-Tracing is optional. To enable it, run `docker compose --profile langfuse up -d` and uncomment the `LANGFUSE_URL` / `OTEL_*` lines in `.env`.
+Tracing is optional. To enable it, run `docker compose --profile phoenix up -d` and uncomment the `PHOENIX_URL` / `OTEL_*` lines in `.env`.
 
 | URL | What |
 |---|---|
 | http://localhost:8080/review/ | Review pages: health, tables (introspection, include/exclude), table docs (describe, answer questions, approve), Q→SQL pairs (generate, validate, repair, approve), Load approved into pgvector, document ingest (PDF/DOCX/HTML/TXT/MD/URL), search tester |
 | http://localhost:8080/ui/ | ADK web UI: chat with agents, events, state |
-| http://localhost:3000 | Langfuse, `langfuse` profile only (login `admin@local.dev` / `admin12345`) |
+| http://localhost:6006 | Arize Phoenix, `phoenix` profile only (no login) |
 | http://localhost:8081 | TEI embeddings (`BAAI/bge-small-en-v1.5`, 384 dims) |
 
-Demo source DB: `postgres://source_ro:source_ro@localhost:5432/source`. It is read-only and seeded from `docker/initdb/seed/source-seed.sql`. Seeding only runs when the `pgvector_data` volume is first created. Reseed with `docker compose down -v`, which wipes **all** volumes, including Langfuse data.
+Demo source DB: `postgres://source_ro:source_ro@localhost:5432/source`. It is read-only and seeded from `docker/initdb/seed/source-seed.sql`. Seeding only runs when the `pgvector_data` volume is first created. Reseed with `docker compose down -v`, which wipes **all** volumes, including Phoenix data.
 
 ## Test
 ```sh

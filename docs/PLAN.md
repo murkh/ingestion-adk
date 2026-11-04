@@ -1,4 +1,4 @@
-# Ingestion pipeline (Go + adk-go + PostgreSQL/pgvector + HF embeddings via TEI + Langfuse) with review UI
+# Ingestion pipeline (Go + adk-go + PostgreSQL/pgvector + HF embeddings via TEI + Arize Phoenix) with review UI
 
 ## Context
 Greenfield repo (`ingestion-adk`, empty). Goal: build an ingestion pipeline whose output is a pgvector store that a later step uses for retrieval:
@@ -13,7 +13,7 @@ Decisions made with the user:
 - **Embeddings**: a downloaded Hugging Face model (`BAAI/bge-small-en-v1.5`, 384 dims) served by a **TEI** sidecar. Its OpenAI-compatible `/v1/embeddings` is called via `openai-go/v3`.
 - **Postgres** is both the source DB and the pgvector store, with separate DSNs.
 - **UI**: the adk-go web launcher serves the **ADK web UI** at `/ui/` (agent chat, events, state, traces) and the REST API at `/api/`. **Minimal server-rendered review pages** sit at `/review/` on the same server. They are served by **Gin** using `html/template` and plain forms, with no JS build.
-- **Observability**: **self-hosted Langfuse v4** in docker-compose, receiving adk-go's OpenTelemetry spans over OTLP/HTTP. There is no official Langfuse Go SDK and none is needed.
+- **Observability**: **self-hosted Arize Phoenix** (single container) in docker-compose, receiving adk-go's OpenTelemetry spans over OTLP/HTTP. No Phoenix Go SDK is needed.
 
 ## Architecture
 - One binary, `cmd/server`, runs everything: `go run ./cmd/server web api webui review`.
@@ -57,7 +57,7 @@ All tools are read-only and run against the **source DB only**, never the vector
 - Agents' claims are never trusted. Every final pair still passes the deterministic `ValidateSQL` gate, which uses the same `runReadOnly`.
 - HITL happens in the review pages, not through ADK tool confirmation. The web UI's rendering of `adk_request_confirmation` is unverified, and form-based review is simpler and persistent.
 
-### Tracing (Langfuse)
+### Tracing (Phoenix)
 - adk-go emits OTel spans:
   - `invoke_agent <name>`;
   - `generate_content <model>` with `gen_ai.*` and token usage attributes;
@@ -65,15 +65,15 @@ All tools are read-only and run against the **source DB only**, never the vector
 - The launcher starts telemetry, sets the global providers and exports through the env vars below. The programmatic runner runs in the same process, so its spans are exported too. **No exporter code is needed.**
   ```
   OTEL_SERVICE_NAME=ingestion-adk
-  OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:3000/api/public/otel
-  OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic <base64(pk:sk)>,x-langfuse-ingestion-version=4
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:6006/v1/traces
+  OTEL_RESOURCE_ATTRIBUTES=openinference.project.name=ingestion-adk
   OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY   # prompts/completions as span attrs
   ```
-- The run helper in `agents.go` wraps each pipeline operation in one root span. ADK spans nest under it, so each operation shows as one trace in Langfuse.
+- The run helper in `agents.go` wraps each pipeline operation in one root span. ADK spans nest under it, so each operation shows as one trace in Phoenix.
   - Span name: `otel.Tracer("ingest").Start(ctx, "describe public.orders")`.
-  - Attributes: `langfuse.trace.name`, `langfuse.session.id=<table>` (groups all runs for one table), `langfuse.trace.tags=[phase]`.
-- **Contingency (only if Phase 1 shows Langfuse not rendering prompts/completions).** ADK writes them to `gen_ai.input.messages`/`gen_ai.output.messages`, which Langfuse may not map.
-  - Fix: a small `sdktrace.SpanExporter` wrapper that copies them to `langfuse.observation.input`/`output`.
+  - Attributes: OpenInference `openinference.span.kind=CHAIN`, `session.id=<table>` (groups all runs for one table), `tag.tags=[phase]`, `input.value`/`output.value`. Trace name = root span name.
+- **Contingency (only if Phoenix does not render prompts/completions).** ADK writes them to `gen_ai.input.messages`/`gen_ai.output.messages`, which Phoenix (OpenInference) may not map.
+  - Fix: a small `sdktrace.SpanExporter` wrapper that copies them to OpenInference `llm.input_messages`/`llm.output_messages`.
   - Wiring: pass it via `launcher.Config.TelemetryOptions: telemetry.WithSpanProcessors(...)`.
   - Lives in `internal/obs/obs.go`, which is only created if needed.
 
@@ -104,7 +104,7 @@ CREATE TABLE rag.embeddings (
 ### Layout
 ```
 PROGRESS.md  docs/PLAN.md
-go.mod  docker-compose.yml (pgvector, TEI, Langfuse stack)  .env.example (+ OTEL_* / LANGFUSE_INIT_*)  README.md (per-phase run/validate steps)
+go.mod  docker-compose.yml (pgvector, TEI, Phoenix)  .env.example (+ OTEL_* / PHOENIX_URL)  README.md (per-phase run/validate steps)
 docker/source-seed.sql            # demo source DB with deliberately ambiguous bits (stat_cd codes, amt w/o unit, FK-less join, stg_ table)
 cmd/server/main.go                # env (mustEnv, fail fast), pools, model, embedder, agents, launcher wiring
 internal/store/store.go           # pgxpool+pgxvec, schema.sql, Embed(), ReplaceSource(), Search(), rag.tables/glossary CRUD
@@ -124,7 +124,7 @@ internal/review/templates/*.html  # embedded via //go:embed
 - `PROGRESS.md` is the living tracker, updated as tasks finish and at every phase gate. It has four sections:
   - **Status**: current phase, state (`in progress` / `awaiting validation` / `validated`), last updated.
   - **Phases**: one checklist per phase, made of task items plus the *User validates* items. Each phase also records `Validated by user: <date>` (empty until sign-off) and a notes line for issues found during validation.
-  - **Decision log**: dated entries for choices made and for deviations from the plan. Examples: the verified adk-go API differs from the plan; the Langfuse contingency was applied; a library swap.
+  - **Decision log**: dated entries for choices made and for deviations from the plan. Examples: the verified adk-go API differs from the plan; the tracing contingency was applied; a library swap.
   - **Open questions / blockers**.
 - Rules:
   - Never tick a *User validates* item or fill `Validated by user` myself; only the user's sign-off does that.
@@ -137,20 +137,16 @@ internal/review/templates/*.html  # embedded via //go:embed
 - docker-compose services:
   - `pgvector/pgvector:pg17`, with two DBs: `source` (seeded from `source-seed.sql`) and `vectors`;
   - TEI cpu image (pinned tag, `./models:/data`, host **:8081**, since ADK web uses :8080);
-  - **Langfuse v4** stack, taken from the official compose with pinned tags:
-    - `langfuse-web` on :3000 and `langfuse-worker`;
-    - its own `postgres:17` (not exposed, kept separate from pgvector);
-    - `clickhouse`, `redis` and `minio`.
-- Langfuse uses `LANGFUSE_INIT_*` env vars for a headless bootstrap: org, project, user and a fixed public/secret key pair. The OTEL header is known up front, with no clicking in the UI.
+  - **Arize Phoenix** (`arizephoenix/phoenix`, pinned tag, `phoenix` profile) on :6006: UI + OTLP/HTTP, no auth locally, data in a named volume.
 - `store`: schema.sql, embedder, `ReplaceSource`, `Search`.
 - `cmd/server` with the launcher wiring, plus a trivial `ping` llmagent on openaimodel. It has one dummy tool and an `OutputSchema`, to prove tools + schema + tracing end to end.
-- `/review/` home page: DB OK, embed model and dim, LLM model name, and a link to Langfuse.
+- `/review/` home page: DB OK, embed model and dim, LLM model name, and a link to Phoenix.
 - *User validates:*
   - `docker compose up` works.
   - TEI curl on :8081 returns 384 floats.
   - `/ui/` chats with `ping` through your LLM endpoint.
   - `/review/` shows health, and the `rag.*` tables exist.
-  - **Langfuse at :3000** shows the `ping` trace with nested agent → LLM → tool spans, token usage and the prompt/completion. If prompt/completion is missing, apply the contingency above.
+  - **Phoenix at :6006** shows the `ping` trace with nested agent → LLM → tool spans, token usage and the prompt/completion. If prompt/completion is missing, apply the contingency above.
 
 **Phase 2: Introspection (deterministic, no LLM)**
 - `Introspect(schema)` collects:
@@ -184,7 +180,7 @@ internal/review/templates/*.html  # embedded via //go:embed
   - Questions are raised for the seeded ambiguities.
   - Answers flow into the regenerated docs.
   - Approval gating works.
-  - Each describe run is one Langfuse trace (session = table) showing the tool calls the agent made.
+  - Each describe run is one Phoenix trace (session = table) showing the tool calls the agent made.
 
 **Phase 4: Q→SQL generation and validation**
 - `qa_generator` llmagent:
@@ -241,17 +237,15 @@ internal/review/templates/*.html  # embedded via //go:embed
   - for policy questions, answers from `doc_chunk` hits with source and heading.
 - It says so when neither source settles the question.
 - It is registered first in the MultiLoader, so it is the `/ui/` default. There is no new UI.
-- *User validates:* data, doc, mixed and unanswerable questions in `/ui/`, and the Langfuse traces.
+- *User validates:* data, doc, mixed and unanswerable questions in `/ui/`, and the Phoenix traces.
 
 ## Risks / verify at phase start
 - `openaimodel` is experimental. `OutputSchema` relies on the injected `set_model_response` tool, so the LLM server must support tool calling. Verified in Phase 1 via the `ping` agent with a schema.
 - Confirm the session `Service` create method and the `runner` usage against v2.5.0 source (Phase 1).
 - Confirm the `functiontool.New` signature, and that tools work together with `OutputSchema` on openaimodel (Phase 1 `ping` agent gets one dummy tool plus a schema).
-- Pin the TEI and Langfuse image tags.
-- The Langfuse stack needs about 4 cores and **16 GiB RAM**. Raise Docker Desktop's memory limit on Windows accordingly.
-- `OTEL_EXPORTER_OTLP_HEADERS` value encoding (a space in `Basic <b64>` may need to be written `%20`) is unverified. Phase 1 checks it.
+- Pin the TEI and Phoenix image tags.
 - ADK warns that its span names and attributes may change between releases.
-- `CAPTURE_MESSAGE_CONTENT` sends prompts, sample rows and SQL to Langfuse. That's fine for a local self-hosted instance, but don't point it at a shared instance with production data.
+- `CAPTURE_MESSAGE_CONTENT` sends prompts, sample rows and SQL to Phoenix. That's fine for a local self-hosted instance, but don't point it at a shared instance with production data.
 - HNSW caps out at 2000 dims, which is fine for bge-small (384).
 - Recommend that the source DSN use a read-only role. The ReadOnly transaction is the second layer of protection.
 

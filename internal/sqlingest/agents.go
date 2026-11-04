@@ -330,14 +330,14 @@ func alignColumns(cols []store.Column, got []store.ColumnDoc) []store.ColumnDoc 
 }
 
 // run executes a pipeline agent once in a fresh in-memory session and returns its output (the
-// outputKey state value). One root span wraps the run, so it is one Langfuse trace grouped by table.
+// outputKey state value). One root span wraps the run, so it is one Phoenix trace grouped by table.
 func run(ctx context.Context, a agent.Agent, phase, table string, state map[string]any, msg string) (string, error) {
 	name := phase + " " + table
 	ctx, span := otel.Tracer("ingest").Start(ctx, name, trace.WithAttributes(
-		attribute.String("langfuse.trace.name", name),
-		attribute.String("langfuse.session.id", table),
-		attribute.StringSlice("langfuse.trace.tags", []string{phase}),
-		attribute.String("langfuse.trace.input", msg),
+		attribute.String("openinference.span.kind", "CHAIN"),
+		attribute.String("session.id", table),
+		attribute.StringSlice("tag.tags", []string{phase}),
+		attribute.String("input.value", msg),
 	))
 	defer span.End()
 	out, err := runAgent(ctx, a, state, msg)
@@ -346,7 +346,7 @@ func run(ctx context.Context, a agent.Agent, phase, table string, state map[stri
 		span.SetStatus(codes.Error, err.Error())
 		return "", err
 	}
-	span.SetAttributes(attribute.String("langfuse.trace.output", out))
+	span.SetAttributes(attribute.String("output.value", out))
 	return out, nil
 }
 

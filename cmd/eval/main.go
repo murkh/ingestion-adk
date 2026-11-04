@@ -186,7 +186,7 @@ func main() {
 		return
 	}
 
-	// Exports ADK spans (model + tool calls) when OTEL_EXPORTER_OTLP_*ENDPOINT is set, e.g. to Langfuse.
+	// Exports ADK spans (model + tool calls) when OTEL_EXPORTER_OTLP_*ENDPOINT is set, e.g. to Phoenix.
 	tel, err := telemetry.New(ctx)
 	if err != nil {
 		log.Fatal(err)
@@ -331,12 +331,12 @@ var answerSQL = regexp.MustCompile("(?is)```sql\\s*\\n(.*?)```")
 func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	// One root span per turn: one Langfuse trace named by case id, turns of a case grouped as a session.
+	// One root span per turn: one Phoenix trace named by case id, turns of a case grouped as a session.
 	ctx, span := otel.Tracer("eval").Start(ctx, sessionID, trace.WithAttributes(
-		attribute.String("langfuse.trace.name", sessionID),
-		attribute.String("langfuse.session.id", sessionID),
-		attribute.StringSlice("langfuse.trace.tags", []string{"eval"}),
-		attribute.String("langfuse.trace.input", q),
+		attribute.String("openinference.span.kind", "CHAIN"),
+		attribute.String("session.id", sessionID),
+		attribute.StringSlice("tag.tags", []string{"eval"}),
+		attribute.String("input.value", q),
 	))
 	defer span.End()
 	res := result{Question: q, Tools: []string{}}
@@ -385,7 +385,7 @@ func runTurn(ctx context.Context, r *runner.Runner, sessionID, q string) result 
 		res.SQL, res.SQLSource = strings.TrimSpace(m[1]), "answer"
 	}
 	res.Secs = time.Since(start).Seconds()
-	span.SetAttributes(attribute.String("langfuse.trace.output", res.Answer))
+	span.SetAttributes(attribute.String("output.value", res.Answer))
 	if res.AgentError != "" {
 		span.SetStatus(codes.Error, res.AgentError)
 	}

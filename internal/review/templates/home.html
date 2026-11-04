@@ -4,7 +4,7 @@
   <tr><th>Vector DB</th><td>{{if .DBError}}<span class="bad">error: {{.DBError}}</span>{{else}}<span class="ok">ok</span>{{end}}</td></tr>
   <tr><th>Embedding model</th><td><code>{{.EmbedModel}}</code> ({{.Dim}} dims)</td></tr>
   <tr><th>LLM model</th><td><code>{{.LLMModel}}</code></td></tr>
-  {{if .LangfuseURL}}<tr><th>Langfuse</th><td><a href="{{.LangfuseURL}}" target="_blank" rel="noopener">{{.LangfuseURL}}</a></td></tr>{{end}}
+  {{if .PhoenixURL}}<tr><th>Phoenix</th><td><a href="{{.PhoenixURL}}" target="_blank" rel="noopener">{{.PhoenixURL}}</a></td></tr>{{end}}
 </table>
 <h2>Tables</h2>
 <table>

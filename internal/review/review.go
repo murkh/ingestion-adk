@@ -41,7 +41,7 @@ type Sublauncher struct {
 	QAGenerator agent.Agent
 	Repairer    agent.Agent
 	LLMModel    string
-	LangfuseURL string
+	PhoenixURL string
 
 	running sync.Map // table name → job name while a background job is queued or running
 	failed  sync.Map // table name → "job: error" of its last failed job
@@ -524,6 +524,6 @@ func (s *Sublauncher) home(c *gin.Context) {
 		"EmbedModel":  s.Store.Emb.Model,
 		"Dim":         s.Store.Dim,
 		"LLMModel":    s.LLMModel,
-		"LangfuseURL": s.LangfuseURL,
+		"PhoenixURL": s.PhoenixURL,
 	})
 }
