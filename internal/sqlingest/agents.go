@@ -106,11 +106,32 @@ func NewAssistant(llm model.LLM, t *Tools) (agent.Agent, error) {
 		Model:                 llm,
 		Instruction:           assistantInstruction,
 		Tools:                 tools,
-		BeforeModelCallbacks:  []llmagent.BeforeModelCallback{t.seedContext, pruneRequest, budgetRequest},
+		BeforeModelCallbacks:  []llmagent.BeforeModelCallback{limitTurns, t.seedContext, pruneRequest, budgetRequest},
 		AfterModelCallbacks:   []llmagent.AfterModelCallback{textToolCalls},
 		OnModelErrorCallbacks: []llmagent.OnModelErrorCallback{retryBadArgs(llm)},
 		GenerateContentConfig: &genai.GenerateContentConfig{Temperature: genai.Ptr(float32(0))},
 	})
+}
+
+// maxTurns caps the assistant's model calls per user message.
+const maxTurns = 10
+
+// limitTurns fails the invocation instead of making model call maxTurns+1.
+func limitTurns(ctx agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+	key := "temp:turns:" + ctx.InvocationID()
+	n := 0
+	v, err := ctx.State().Get(key)
+	switch {
+	case errors.Is(err, session.ErrStateKeyNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		n = v.(int)
+	}
+	if n >= maxTurns {
+		return nil, fmt.Errorf("turn limit: %d model calls without a final answer", maxTurns)
+	}
+	return nil, ctx.State().Set(key, n+1)
 }
 
 // Some models (Qwen through Bedrock) sometimes write a tool call as text instead of a tool_calls entry:

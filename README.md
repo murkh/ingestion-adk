@@ -35,3 +35,12 @@ Demo source DB: `postgres://source_ro:source_ro@localhost:5432/source`. It is re
 ```sh
 go vet ./... && go test ./...   # DB/TEI-backed tests skip unless SOURCE_DATABASE_URL, VECTOR_DATABASE_URL and EMBED_* are set
 ```
+
+## Eval
+Runs the assistant over question files and grades its SQL against `expected_sql`. It needs `.env` and the running stack. Results go to `eval-out/`.
+```sh
+go run ./cmd/eval -label myrun                              # default questions: wms3pl-corrected/*.yaml
+go run ./cmd/eval -q 'bird/bird.jsonl' -label bird -j 4     # other question set, 4 cases at once
+go run ./cmd/eval -check                                    # validate expected SQL only, no agent
+go run ./cmd/eval -h                                        # all flags (-only, -rescore, -merge, -platform-ruler, ...)
+```
